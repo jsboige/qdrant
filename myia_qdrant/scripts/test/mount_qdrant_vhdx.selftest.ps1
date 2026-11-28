@@ -63,6 +63,90 @@ if ($TestRepair) {
     if ($proxyAfter -notmatch 'proxy-alias-ok') { Write-Host "    FAIL : alias proxy perdu"; $fail++ }
 }
 
+# --- 2c) logique du payload bash de scan proxy (Maintenance #376) : fixture /proc, aucun wsl ---
+# Le payload REEL est decode dans un fichier, precede de readlink/nsenter factices, et execute par
+# Git Bash sur une arborescence /proc fabriquee. Verifie : filtre docker-desktop-*, dedup par
+# namespace, distinction ko (sentinel lue et != 285) / unk (stat en echec), compteur ns=0.
+$pm = [regex]::Match($text, "(?s)\`$proxyAliasScript = @'\r?\n(.*?)\r?\n'@")
+if (-not $pm.Success) { Write-Host "[2c] here-string proxyAliasScript INTROUVABLE"; exit 1 }
+$proxyPayload = $pm.Groups[1].Value -replace "`r", ""
+$bashExe = $null
+# Ne JAMAIS prendre C:\WINDOWS\system32\bash.exe : c'est le lanceur WSL, il demarrerait une distro
+# et ne resout pas les chemins Windows. Ce selftest n'a pas le droit de toucher WSL.
+$bashCand = @('C:\Program Files\Git\bin\bash.exe', 'C:\Program Files\Git\usr\bin\bash.exe', 'C:\Program Files (x86)\Git\bin\bash.exe')
+$gc = Get-Command bash.exe -ErrorAction SilentlyContinue | Where-Object { $_.Source -notlike '*\system32\*' } | Select-Object -First 1
+if ($gc) { $bashCand += $gc.Source }
+foreach ($cand in $bashCand) { if ($cand -and (Test-Path $cand)) { $bashExe = $cand; break } }
+if (-not $bashExe) {
+    Write-Host "[2c] SKIP : bash.exe introuvable -- logique du payload bash NON MESUREE"
+} else {
+    $fx = 'd:\qdrant\.tmp\m376_scan_fx'
+    if ($fx -notlike '*m376_scan_fx') { Write-Host "[2c] chemin de fixture inattendu : $fx"; exit 1 }
+    # Nettoyage best-effort : un shell dont le cwd est la fixture verrouille le dossier sous Windows ;
+    # les fichiers sont de toute facon reecrits plus bas.
+    if (Test-Path $fx) { try { Remove-Item -Recurse -Force $fx -ErrorAction Stop } catch { Write-Host "[2c] fixture existante non supprimable (cwd ouvert ailleurs) -- reecriture en place" } }
+    foreach ($p in @(101, 102, 201, 202, 300)) { New-Item -ItemType Directory -Force (Join-Path $fx "proc\$p") | Out-Null }
+    $fxU = $fx -replace '\\', '/'
+    # Git Bash (MSYS) ne resout pas "d:/..." : il lui faut la forme POSIX "/d/...".
+    $fxP = '/' + $fxU.Substring(0, 1).ToLower() + $fxU.Substring(2)
+    $harness = @'
+set -u
+FX="__FX__"
+SCEN="${SCEN:-ok}"
+# Fixture : 101 et 102 partagent le ns 7001, 201 et 202 le ns 7002, 300 n'est pas un proxy.
+readlink() {
+  case "$*" in
+    __FX__/proc/101/*|__FX__/proc/102/*) echo 'mnt:[7001]' ;;
+    __FX__/proc/201/*|__FX__/proc/202/*) echo 'mnt:[7002]' ;;
+    *) echo 'mnt:[9999]' ;;
+  esac
+}
+nsenter() {
+  nspid="$2"; shift
+  case "$*" in
+    *bash\ -c*) return 0 ;;
+    *stat\ -c\ %s*)
+      case "$SCEN" in
+        ok)     echo 285 ;;
+        repare) if [ -f "$FX/marker.$nspid" ]; then echo 285; else : > "$FX/marker.$nspid"; fi ;;
+        ko)     if [ -f "$FX/marker.$nspid" ]; then echo 7;   else : > "$FX/marker.$nspid"; fi ;;
+        unk)    if [ -f "$FX/marker.$nspid" ]; then return 1; else : > "$FX/marker.$nspid"; fi ;;
+        *)      echo 285 ;;
+      esac ;;
+    *) return 0 ;;
+  esac
+}
+'@
+    $harness = $harness.Replace('__FX__', $fxP)
+    $scanSh = Join-Path $fx 'scan.sh'
+    # Le payload parcourt /proc/[0-9]* et derive le pid par ${d#/proc/} : on le fait pointer sur la
+    # fixture (meme code, autre racine). Le marqueur @ROOT@ evite de re-prefixer le chemin deja pose.
+    $fxPayload = $proxyPayload.Replace('${d#/proc/}', '${d#@ROOTPROC@}').Replace('/proc/', "$fxP/proc/").Replace('@ROOTPROC@', "$fxP/proc/")
+    [System.IO.File]::WriteAllText($scanSh, ($harness + "`n" + $fxPayload + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+    function Set-Comms([string]$mode) {
+        $map = if ($mode -eq 'proxy') { @{ '101' = 'docker-desktop'; '102' = 'docker-desktop-proxy'; '201' = 'docker-desktop'; '202' = 'docker-desktop-guest'; '300' = 'bash' } } else { @{ '101' = 'bash'; '102' = 'bash'; '201' = 'bash'; '202' = 'bash'; '300' = 'bash' } }
+        foreach ($k in $map.Keys) { [System.IO.File]::WriteAllText((Join-Path $fx "proc\$k\comm"), $map[$k], (New-Object System.Text.UTF8Encoding($false))) }
+    }
+    $scenCases = @(
+        @{ S = 'ok';     Exp = 'ns=2 ok=2 fixed=0 ko=0 unk=0'; Note = 'les 2 ns uniques resolvent (dedup 4 pids -> 2 ns)' },
+        @{ S = 'repare'; Exp = 'ns=2 ok=0 fixed=2 ko=0 unk=0'; Note = 'alias mort dans les 2 ns -> re-bind -> fixed' },
+        @{ S = 'ko';     Exp = 'ns=2 ok=0 fixed=0 ko=2 unk=0'; Note = 'sentinel LUE != 285 apres reparation -> preuve negative' },
+        @{ S = 'unk';    Exp = 'ns=2 ok=0 fixed=0 ko=0 unk=2'; Note = 'stat en echec -> non mesure, jamais OK' },
+        @{ S = 'aucun';  Exp = 'ns=0 ok=0 fixed=0 ko=0 unk=0'; Note = 'aucun ns docker-desktop -> angle mort explicite' }
+    )
+    foreach ($c in $scenCases) {
+        Get-ChildItem $fx -Filter 'marker.*' -ErrorAction SilentlyContinue | Remove-Item
+        Set-Comms $(if ($c.S -eq 'aucun') { 'aucun' } else { 'proxy' })
+        $env:SCEN = $c.S
+        $out = (& $bashExe "$fxP/scan.sh" 2>&1 | Out-String)
+        $verdict = (($out -split "`r?`n") | Where-Object { $_ -match '^proxy-alias-scan-done:' } | Select-Object -First 1)
+        $ok = $verdict -and ($verdict.Trim() -eq "proxy-alias-scan-done:$($c.Exp)")
+        Write-Host ("[2c] scenario {0,-6} -> {1} ({2})" -f $c.S, $(if ($verdict) { $verdict.Trim() } else { '(aucune ligne de verdict)' }), $c.Note)
+        if (-not $ok) { $fail++; Write-Host "    FAIL (attendu proxy-alias-scan-done:$($c.Exp))"; ($out -split "`r?`n") | ForEach-Object { Write-Host "      $_" } }
+    }
+    Remove-Item Env:\SCEN -ErrorAction SilentlyContinue
+}
+
 # --- 3) tests unitaires du code PS reel ---
 $startMark = '$aliasVerdict = ""'
 $endMark = '# --- Phase 5:'
@@ -81,6 +165,8 @@ function wsl.exe {
         'sain'    { $global:LASTEXITCODE = 0; 'alias-ok:sain' }
         'repare'  { $global:LASTEXITCODE = 0; 'alias-ok:repare' }
         'ko'      { $global:LASTEXITCODE = 0; 'alias-ko:0' }
+        # Maintenance #376 : un ko n'arrete PAS la boucle, la tentative suivante repare.
+        'ko1'     { if ($script:Calls -eq 1) { $global:LASTEXITCODE = 0; 'alias-ko:0' } else { $global:LASTEXITCODE = 0; 'alias-ok:repare' } }
         'sourd'   { }                                   # sortie vide, rc -1 (0x8007274c)
         'flaky'   { if ($script:Calls -eq 1) { } else { $global:LASTEXITCODE = 0; 'alias-ok:sain' } }
         'bruit'   { $global:LASTEXITCODE = -1; 'Une tentative de connexion a echoue'; ''; 'alias-ok:sain' }
@@ -88,20 +174,22 @@ function wsl.exe {
 }
 $Distro = 'Ubuntu'; $aliasPoint = '/srv/qdrant-e'; $MountPoint = '/mnt/qdrant-e'
 $cases = @(
-    @{ Mode = 'sain';   ExpCalls = 1; ExpLvl = 'OK';   ExpTxt = 'sain' },
-    @{ Mode = 'repare'; ExpCalls = 1; ExpLvl = 'OK';   ExpTxt = 'repare' },
-    @{ Mode = 'ko';     ExpCalls = 1; ExpLvl = 'ERR';  ExpTxt = 'NON VERIFIE' },
-    @{ Mode = 'sourd';  ExpCalls = 3; ExpLvl = 'WARN'; ExpTxt = 'sonde sourde' },
-    @{ Mode = 'flaky';  ExpCalls = 2; ExpLvl = 'OK';   ExpTxt = 'sain' },
-    @{ Mode = 'bruit';  ExpCalls = 1; ExpLvl = 'OK';   ExpTxt = 'sain' }
+    @{ Mode = 'sain';   ExpCalls = 1; ExpLvl = 'OK';   ExpTxt = 'sain';          ExpKo = $false; ExpVrf = $true  },
+    @{ Mode = 'repare'; ExpCalls = 1; ExpLvl = 'OK';   ExpTxt = 'repare';        ExpKo = $false; ExpVrf = $true  },
+    @{ Mode = 'ko';     ExpCalls = 3; ExpLvl = 'ERR';  ExpTxt = 'NON VERIFIE';   ExpKo = $true;  ExpVrf = $false },
+    @{ Mode = 'ko1';    ExpCalls = 2; ExpLvl = 'OK';   ExpTxt = 'repare';        ExpKo = $false; ExpVrf = $true  },
+    @{ Mode = 'sourd';  ExpCalls = 3; ExpLvl = 'WARN'; ExpTxt = 'sonde sourde';  ExpKo = $false; ExpVrf = $false },
+    @{ Mode = 'flaky';  ExpCalls = 2; ExpLvl = 'OK';   ExpTxt = 'sain';          ExpKo = $false; ExpVrf = $true  },
+    @{ Mode = 'bruit';  ExpCalls = 1; ExpLvl = 'OK';   ExpTxt = 'sain';          ExpKo = $false; ExpVrf = $true  }
 )
 foreach ($c in $cases) {
     $script:Mode = $c.Mode; $script:Calls = 0; $script:Logs = @()
+    $script:AliasKo = $false; $script:AliasKoDetail = ""; $script:AliasVerified = $false
     Invoke-Expression $block
     $last = $script:Logs | Select-Object -Last 1
-    $ok = ($script:Calls -eq $c.ExpCalls) -and $last.StartsWith("[$($c.ExpLvl)]") -and ($last -like "*$($c.ExpTxt)*")
-    Write-Host ("[3] cas {0,-7} appels={1} -> {2}" -f $c.Mode, $script:Calls, $last)
-    if (-not $ok) { Write-Host "    FAIL (attendu appels=$($c.ExpCalls), [$($c.ExpLvl)] *$($c.ExpTxt)*)"; $fail++ }
+    $ok = ($script:Calls -eq $c.ExpCalls) -and $last.StartsWith("[$($c.ExpLvl)]") -and ($last -like "*$($c.ExpTxt)*") -and ($script:AliasKo -eq $c.ExpKo) -and ($script:AliasVerified -eq $c.ExpVrf)
+    Write-Host ("[3] cas {0,-7} appels={1} ko={2} verified={3} -> {4}" -f $c.Mode, $script:Calls, $script:AliasKo, $script:AliasVerified, $last)
+    if (-not $ok) { Write-Host "    FAIL (attendu appels=$($c.ExpCalls), [$($c.ExpLvl)] *$($c.ExpTxt)*, ko=$($c.ExpKo), verified=$($c.ExpVrf))"; $fail++ }
 }
 # --- 4) Phase 4 : label illisible => AUCUN umount (code PS reel extrait) ---
 $p4s = $text.IndexOf('$mountInfo = & wsl.exe'); $p4e = $text.IndexOf('if ($needMount) {')
@@ -155,19 +243,26 @@ function docker.exe {
     $global:LASTEXITCODE = 0
 }
 $p6cases = @(
-    @{ Id = 'C';  Mode = 'bad-engine'; Coll = ''; Alias = $false; Exit = 10; Note = 'moteur injoignable => refus, AUCUN compose' },
-    @{ Id = 'D';  Mode = 'bad-exec';   Coll = ''; Alias = $false; Exit = 10; Note = 'healthy + docker exec en echec => refus, AUCUN compose' },
-    @{ Id = 'D2'; Mode = 'bad-exec';   Coll = ''; Alias = $true;  Exit = 0;  Note = 'idem MAIS sentinel alias lu 285 => store prouve, exit 0 sans geste' },
-    @{ Id = 'D3'; Mode = 'bad-exec';   Coll = ''; Alias = $false; Exit = 10; Note = 'idem sans preuve => exit 10' },
-    @{ Id = 'F';  Mode = 'absent';     Coll = ''; Alias = $false; Exit = 0;  Note = 'conteneur supprime => compose up voulu (chemin restart atteint)' },
-    @{ Id = 'F2'; Mode = 'stopped';    Coll = ''; Alias = $false; Exit = 0;  Note = 'conteneur arrete => compose up voulu' },
-    @{ Id = 'G';  Mode = 'healthy';    Coll = '118'; Alias = $false; Exit = 0; Note = 'healthy + 118 collections => idempotent, exit 0' },
-    @{ Id = 'H';  Mode = 'healthy';    Coll = '3';   Alias = $false; Exit = 0; Note = 'healthy + compteur LU 3 => preuve positive, recreate voulu' },
-    @{ Id = 'I';  Mode = 'healthy';    Coll = '';    Alias = $false; Exit = 10; Note = 'compteur VIDE (aucun chiffre) => non mesure, refus' }
+    @{ Id = 'C';  Mode = 'bad-engine'; Coll = ''; Alias = $false; Ko = $false; Exit = 10; Note = 'moteur injoignable => refus, AUCUN compose' },
+    @{ Id = 'D';  Mode = 'bad-exec';   Coll = ''; Alias = $false; Ko = $false; Exit = 10; Note = 'healthy + docker exec en echec => refus, AUCUN compose' },
+    @{ Id = 'D2'; Mode = 'bad-exec';   Coll = ''; Alias = $true;  Ko = $false; Exit = 0;  Note = 'idem MAIS sentinel alias lu 285 => store prouve, exit 0 sans geste' },
+    @{ Id = 'D3'; Mode = 'bad-exec';   Coll = ''; Alias = $false; Ko = $false; Exit = 10; Note = 'idem sans preuve => exit 10' },
+    @{ Id = 'D5'; Mode = 'bad-exec';   Coll = ''; Alias = $false; Ko = $true;  Exit = 11; Note = '#376 : alias PROUVE KO => exit 11 (preuve negative avant non-mesure)' },
+    @{ Id = 'F';  Mode = 'absent';     Coll = ''; Alias = $false; Ko = $false; Exit = 0;  Note = 'conteneur supprime => compose up voulu (chemin restart atteint)' },
+    @{ Id = 'F2'; Mode = 'stopped';    Coll = ''; Alias = $false; Ko = $false; Exit = 0;  Note = 'conteneur arrete => compose up voulu' },
+    @{ Id = 'G';  Mode = 'healthy';    Coll = '118'; Alias = $true;  Ko = $false; Exit = 0; Note = '#376 : healthy + 118 + alias verifie => idempotent, exit 0' },
+    @{ Id = 'G2'; Mode = 'healthy';    Coll = '118'; Alias = $false; Ko = $false; Exit = 10; Note = '#376 : healthy + 118 SANS preuve d.alias => exit 10, pas de sortie OK' },
+    @{ Id = 'G3'; Mode = 'healthy';    Coll = '118'; Alias = $false; Ko = $true;  Exit = 11; Note = '#376 : healthy + 118 + alias prouve KO => exit 11' },
+    @{ Id = 'G4'; Mode = 'healthy';    Coll = '118'; Alias = $true;  Ko = $true;  Exit = 11; Note = '#376 : KO l.emporte sur la preuve positive du scan' },
+    @{ Id = 'H';  Mode = 'healthy';    Coll = '3';   Alias = $false; Ko = $false; Exit = 0;  Note = 'healthy + compteur LU 3 => preuve positive, recreate voulu' },
+    @{ Id = 'H2'; Mode = 'healthy';    Coll = '3';   Alias = $false; Ko = $true;  Exit = 0;  Note = '#376 : un alias KO ne bloque PAS la remise en route (porte sentinel)' },
+    @{ Id = 'I';  Mode = 'healthy';    Coll = '';    Alias = $false; Ko = $false; Exit = 10; Note = 'compteur VIDE (aucun chiffre) => non mesure, refus' },
+    @{ Id = 'I2'; Mode = 'healthy';    Coll = '';    Alias = $false; Ko = $true;  Exit = 11; Note = '#376 : compteur vide + alias prouve KO => exit 11' }
 )
 foreach ($c in $p6cases) {
     $script:Mode = $c.Mode; $script:Coll = $c.Coll; $script:Logs = @()
     $AliasVerified = $c.Alias
+    $script:AliasKo = $c.Ko; $script:AliasKoDetail = $(if ($c.Ko) { 'test : preuve negative' } else { '' })
     $rc = 0; $err = ''
     try { & ([ScriptBlock]::Create($p6)) } catch { $err = $_.Exception.Message; if ($err -match '^EXIT:(\d+)$') { $rc = [int]$matches[1] } else { $rc = -99 } }
     $recreate = ($script:Logs -match 'compose up voulu|recreate voulu|preuve positive d.un mauvais store').Count -gt 0
@@ -175,6 +270,50 @@ foreach ($c in $p6cases) {
     $ok = ($rc -eq $c.Exit) -and ($recreate -eq $expRecreate)
     Write-Host ("[5] cas {0,-3} exit={1,3} recreate={2} -> {3} ({4})" -f $c.Id, $rc, $recreate, $(if ($ok) { 'PASS' } else { 'FAIL' }), $c.Note)
     if (-not $ok) { $fail++; Write-Host "    erreur: $err"; $script:Logs | ForEach-Object { Write-Host "      $_" } }
+}
+# --- 6) Phase 6 : verdict du scan de namespaces proxy (Maintenance #376) ---
+# Code REEL extrait, wsl.exe factice qui rend la sortie du payload ; aucun nsenter lance.
+$p6bs = $text.IndexOf('$proxyAliasOut = & wsl.exe')
+$p6be = $text.IndexOf('if (-not (Test-Path $ComposePath)) {')
+if ($p6bs -lt 0 -or $p6be -lt 0) { Write-Host "[6] marqueurs du verdict proxy INTROUVABLES"; exit 1 }
+$p6b = $text.Substring($p6bs, $p6be - $p6bs)
+$proxyAliasB64 = ''
+function wsl.exe { $global:LASTEXITCODE = 0; $script:ScanOut }
+$scanCases = @(
+    @{ Id = 'all-ok'; Out = @('proxy-alias-ok:pid=2244 ns=mnt:[4026532221]', 'proxy-alias-scan-done:ns=2 ok=2 fixed=0 ko=0 unk=0'); Vrf = $true;  Ko = $false; Lvl = 'OK';   Txt = 'preuve positive' },
+    @{ Id = 'fixed';  Out = @('proxy-alias:pid=1 ns=mnt:[1] avant='' apres=''285''', 'proxy-alias-scan-done:ns=2 ok=0 fixed=2 ko=0 unk=0');  Vrf = $true;  Ko = $false; Lvl = 'OK';   Txt = 'preuve positive' },
+    @{ Id = 'ko';     Out = @('proxy-alias-ko:pid=9 ns=mnt:[9] apres=''7''', 'proxy-alias-scan-done:ns=2 ok=1 fixed=0 ko=1 unk=0');         Vrf = $false; Ko = $true;  Lvl = 'ERR';  Txt = 'preuve negative' },
+    @{ Id = 'ns0';    Out = @('proxy-alias-scan-done:ns=0 ok=0 fixed=0 ko=0 unk=0');                                              Vrf = $false; Ko = $false; Lvl = 'WARN'; Txt = 'angle mort' },
+    @{ Id = 'unk';    Out = @('proxy-alias-unk:pid=7 ns=mnt:[7] (stat rc=1 : non mesure)', 'proxy-alias-scan-done:ns=1 ok=0 fixed=0 ko=0 unk=1'); Vrf = $false; Ko = $false; Lvl = 'WARN'; Txt = 'pas une preuve' },
+    @{ Id = 'aucune'; Out = @();                                                                                             Vrf = $false; Ko = $false; Lvl = 'WARN'; Txt = 'NON MESURE' }
+)
+foreach ($c in $scanCases) {
+    $script:ScanOut = $c.Out; $script:Logs = @()
+    $script:AliasVerified = $false; $script:AliasKo = $false; $script:AliasKoDetail = ''
+    Invoke-Expression $p6b
+    $last = $script:Logs | Select-Object -Last 1
+    $ok = ($script:AliasVerified -eq $c.Vrf) -and ($script:AliasKo -eq $c.Ko) -and $last.StartsWith("[$($c.Lvl)]") -and ($last -like "*$($c.Txt)*")
+    Write-Host ("[6] cas {0,-7} verified={1} ko={2} -> {3}" -f $c.Id, $script:AliasVerified, $script:AliasKo, $last)
+    if (-not $ok) { $fail++; Write-Host "    FAIL (attendu verified=$($c.Vrf), ko=$($c.Ko), [$($c.Lvl)] *$($c.Txt)*)" }
+}
+
+# --- 7) sortie finale post-restart : un alias KO est signale meme quand le conteneur est sain ---
+$m7 = [regex]::Match($text, '(?s)(if \(\$healthy\) \{\r?\n.*?container ne demarre pas correctement\."\r?\n\})')
+if (-not $m7.Success) { Write-Host "[7] bloc final post-restart INTROUVABLE"; exit 1 }
+$p7 = $m7.Groups[1].Value -replace '(?m)^(\s*)exit (\d+)\s*$', '$1throw "EXIT:$2"'
+$healthy = $true
+$finCases = @(
+    @{ Id = 'J';  Ko = $false; Exit = 0;  Lvl = 'OK' },
+    @{ Id = 'J2'; Ko = $true;  Exit = 11; Lvl = 'ERROR' }
+)
+foreach ($c in $finCases) {
+    $script:Logs = @(); $script:AliasKo = $c.Ko; $script:AliasKoDetail = $(if ($c.Ko) { 'PID-1 : alias-ko:0 apres 3 tentative(s)' } else { '' })
+    $rc = 0; $err = ''
+    try { & ([ScriptBlock]::Create($p7)) } catch { $err = $_.Exception.Message; if ($err -match '^EXIT:(\d+)$') { $rc = [int]$matches[1] } else { $rc = -99 } }
+    $last = $script:Logs | Select-Object -Last 1
+    $ok = ($rc -eq $c.Exit) -and $last.StartsWith("[$($c.Lvl)]")
+    Write-Host ("[7] cas {0,-3} exit={1,3} ko={2} -> {3}" -f $c.Id, $rc, $c.Ko, $last)
+    if (-not $ok) { $fail++; Write-Host "    FAIL (attendu exit=$($c.Exit), [$($c.Lvl)])"; $script:Logs | ForEach-Object { Write-Host "      $_" } }
 }
 Write-Host "RESULTAT : $(if ($fail -eq 0) { 'TOUT PASS' } else { "$fail ECHEC(S)" })"
 exit $fail
