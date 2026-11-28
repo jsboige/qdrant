@@ -59,6 +59,26 @@
         ete lu = 285 dans ce meme run (preuve positive du store) => exit 0 sans geste ;
       - moteur injoignable / healthcheck illisible => exit 10, aucun compose down/up.
     Un "compose introuvable" reste un avertissement suivi d'exit 0 (rien a relancer).
+
+    Update 2026-11-28 (Maintenance #376 -- l'alias /srv/qdrant-e rend un verdict, plus un simple log) :
+    avant, un alias KO apres bind n'etait qu'une ligne "ERR" et le script pouvait finir par exit 0 ;
+    le scan des namespaces proxy etait lu comme "au moins un OK" ; la sortie idempotente acceptait
+    "compteur >= 50" sans preuve d'alias. Desormais l'alias a TROIS etats, jamais deux :
+      - preuve POSITIVE  = sentinel LUE = 285 a travers l'alias (PID-1, ou CHAQUE namespace
+                           docker-desktop decouvert par le scan de la Phase 6) ;
+      - preuve NEGATIVE  = sentinel LUE et != 285 apres la reparation du payload (PID-1 apres
+                           3 tentatives, ou un namespace proxy apres re-bind) ;
+      - NON MESURE       = ni l'un ni l'autre : sonde wsl.exe sourde, scan sans ligne de verdict,
+                           0 namespace decouvert, stat en echec. Jamais une preuve (#380).
+      - preuve negative + sortie "sans geste" (healthy + compteur >= 50, healthy + compteur
+        illisible, --SkipDocker) => exit 11, AUCUN compose down/up ;
+      - alias non mesure + healthy + compteur >= 50 => exit 10, aucun geste (avant : exit 0) ;
+      - conteneur a remettre en route (absent, arrete, unhealthy, compteur < 50) : la remise en
+        route n'est PAS bloquee par un alias KO -- la porte sentinel de l'entrypoint tranche au
+        moment du bind ; si le conteneur finit healthy avec un alias prouve KO => exit 11.
+    Codes de sortie : 0 OK · 2 non admin · 3 VHDX · 4 device · 5 montage · 6 mauvais store (label) ·
+    7 Docker non pret · 8 pas healthy apres restart · 10 etat INCONNU (mesure manquante) ·
+    11 alias /srv/qdrant-e prouve KO.
 #>
 
 [CmdletBinding()]
@@ -290,6 +310,13 @@ $aliasPoint = "/srv/qdrant-e"
 # quand le compteur de collections est illisible. Elle est portee par une variable de script pour
 # etre transmise a la decision de restart (le switch de parametre reste disponible pour les tests).
 $script:AliasVerified = $false
+# Maintenance #376 : preuve NEGATIVE = sentinel LUE et != 285 apres la reparation du payload, dans
+# PID-1 ou dans un namespace proxy. Elle n'interdit PAS de remettre un conteneur en route (la porte
+# sentinel de l'entrypoint reste le filet anti-split-brain au moment du bind) ; elle interdit toute
+# reponse "OK sans geste" : voir la decision de la Phase 6 et la sortie finale.
+# Ni AliasKo ni AliasVerified = NON MESURE (sonde sourde, scan sans verdict) : jamais une preuve.
+$script:AliasKo = $false
+$script:AliasKoDetail = ""
 # 13/11/2026 : l'echec du bind etait MASQUE (2>&1 | Out-Null + log inconditionnel) -- apres le
 # reboot du 13/11 l'alias est reste mort 65 min sans aucune trace dans le log. On capture le rc
 # et on VERIFIE le sentinel A TRAVERS l'alias ; 2eme tentative = purge d'un bind perime.
@@ -330,13 +357,22 @@ for ($attempt = 1; $attempt -le 3; $attempt++) {
     $aliasOut = & wsl.exe -d $Distro -u root -- nsenter -t 1 -m -- bash -c "echo $aliasB64 | base64 -d | bash" 2>&1
     $aliasRc = $LASTEXITCODE
     $aliasVerdict = [string](@((($aliasOut | Out-String).Trim() -split "`r?`n") | Where-Object { $_ -match "^alias-(ok|ko):" }) | Select-Object -First 1)
-    if ($aliasVerdict) { break }
+    # Maintenance #376 : seul alias-ok arrete la boucle. Un verdict alias-ko RECOMMENCE (chaque
+    # tentative relance la reparation du payload) -- c'est le sens de "apres retries" ; une sonde
+    # sourde (aucune ligne de verdict) reste sans verdict : ce n'est ni un ok ni un ko.
+    if ($aliasVerdict -match "^alias-ok:") { break }
 }
 if ($aliasVerdict -match "^alias-ok:") {
     $script:AliasVerified = $true
     Log "Alias $aliasPoint -> $MountPoint verifie par le sentinel ($($aliasVerdict.Split(':')[1]), tentative $attempt)" "OK"
 } elseif ($aliasVerdict) {
-    Log "Alias $aliasPoint -> $MountPoint NON VERIFIE apres bind : $aliasVerdict -- un compose up binderait le rootfs" "ERR"
+    # Maintenance #376 : preuve NEGATIVE apres les tentatives (la boucle ne s'arrete pas sur un ko).
+    # On continue -- la Phase 5 diagnostique le point de montage par device, et un conteneur a
+    # remettre en route doit l'etre -- mais aucune sortie "OK sans geste" ne sera plus possible :
+    # la decision de la Phase 6 sort par le code 11.
+    $script:AliasKo = $true
+    $script:AliasKoDetail = "PID-1 : $aliasVerdict apres $($attempt - 1) tentative(s)"
+    Log "Alias $aliasPoint -> $MountPoint NON VERIFIE apres bind : $aliasVerdict ($($attempt - 1) tentative(s)) -- preuve negative, sortie sans geste refusee (exit 11) ; un compose up binderait le rootfs" "ERR"
 } else {
     Log "Alias $aliasPoint -> $MountPoint : sonde sourde (wsl.exe sans reponse, rc=$aliasRc) apres $($attempt - 1) tentative(s) -- AUCUN geste, etat INCONNU ; le sweep verifie les 2 namespaces" "WARN"
 }
@@ -414,6 +450,10 @@ foreach ($l in (($nsOut | Out-String).Trim() -split "`r?`n")) { if ($l) { Log " 
 # --- Phase 6: Wait Docker + Restart qdrant_production ---
 if ($SkipDocker) {
     Log "Phase 6 SKIPPED (--SkipDocker)"
+    # Maintenance #376 : meme sans la Phase 6, un alias prouve KO ne sort pas par 0.
+    if ($script:AliasKo) {
+        FailExit -Code 11 -EventId 713 -Message "Phase 6 ignoree (--SkipDocker) mais alias /srv/qdrant-e prouve KO ($($script:AliasKoDetail)) : le prochain compose up binderait le mauvais store. Aucun geste (Maintenance #376)."
+    }
     exit 0
 }
 
@@ -471,6 +511,12 @@ mpt=/mnt/qdrant-e
 expected=285
 nfix=0
 nok=0
+# Maintenance #376 : verdict par namespace DECOUVERT -- nns, nko (sentinel lue et != 285 apres
+# reparation = preuve negative), nunk (stat en echec = non mesure).
+nns=0
+nko=0
+nunk=0
+seen=""
 for d in /proc/[0-9]*; do
   pid=${d#/proc/}
   comm=$(cat $d/comm 2>/dev/null) || continue
@@ -479,6 +525,12 @@ for d in /proc/[0-9]*; do
     *) continue ;;
   esac
   ns=$(readlink $d/ns/mnt 2>/dev/null) || continue
+  # Maintenance #376 : un namespace compte pour UN, quel que soit le nombre de processus qui le
+  # partagent. Le verdict final distingue "lu et mauvais" (ko = preuve negative) de "non mesure"
+  # (unk = stat en echec) -- les deux n'etaient pas comptes du tout.
+  case " $seen " in *" $ns "*) continue ;; esac
+  seen="$seen $ns"
+  nns=$((nns+1))
   sz=$(nsenter -t $pid -m -- stat -c %s $alias/qdrant_data/storage/.qdrant_vhdx_sentinel 2>/dev/null)
   if [ "$sz" = "$expected" ]; then
     echo "proxy-alias-ok:pid=$pid ns=$ns"
@@ -494,23 +546,59 @@ for d in /proc/[0-9]*; do
   # avant de re-binder -- meme remede que la repair manuelle du 17/11 13:12.
   nsenter -t $pid -m -- bash -c "mkdir -p $alias; umount -l $alias 2>/dev/null; mount --bind $mpt $alias && mount --make-shared $alias" 2>&1
   sz2=$(nsenter -t $pid -m -- stat -c %s $alias/qdrant_data/storage/.qdrant_vhdx_sentinel 2>/dev/null)
+  rc2=$?
   echo "proxy-alias:pid=$pid ns=$ns avant='${sz}' apres='${sz2}'"
-  [ "$sz2" = "$expected" ] && nfix=$((nfix+1))
+  if [ "$sz2" = "$expected" ]; then
+    nfix=$((nfix+1))
+  elif [ "$rc2" -eq 0 ]; then
+    # Maintenance #376 : sentinel LUE et != 285 apres reparation = preuve NEGATIVE pour ce namespace.
+    nko=$((nko+1))
+    echo "proxy-alias-ko:pid=$pid ns=$ns apres='${sz2}'"
+  else
+    # Maintenance #376 : stat en echec (processus disparu, nsenter refuse) = NON MESURE, jamais un OK.
+    nunk=$((nunk+1))
+    echo "proxy-alias-unk:pid=$pid ns=$ns (stat rc=$rc2 : non mesure)"
+  fi
 done
-echo "proxy-alias-scan-done:ok=$nok fixed=$nfix"
+echo "proxy-alias-scan-done:ns=$nns ok=$nok fixed=$nfix ko=$nko unk=$nunk"
 '@
 # CR-proof (lecon 31/10) : strip des \r AVANT encodage (checkout autocrlf).
 $proxyAliasLf = $proxyAliasScript -replace "`r", ""
 $proxyAliasB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($proxyAliasLf))
 $proxyAliasOut = & wsl.exe -d $Distro -u root -- nsenter -t 1 -m -- bash -c "echo $proxyAliasB64 | base64 -d | bash" 2>&1
-foreach ($l in (($proxyAliasOut | Out-String).Trim() -split "`r?`n")) {
-    if ($l) {
-        Log "  $l"
-        if ($l -match "^proxy-alias-scan-done:ok=(\d+) fixed=(\d+)" -and (([int]$matches[1] + [int]$matches[2]) -gt 0)) {
-            # Au moins un namespace proxy dont le sentinel vaut 285 : preuve positive du store.
+# Maintenance #376 : VERDICT du scan (la ligne de fin porte un compte par namespace DECOUVERT) :
+#   ko > 0                          => preuve NEGATIVE : $script:AliasKo (aucune sortie "OK sans geste") ;
+#   ns = 0                          => angle mort : aucun namespace proxy decouvert, ni preuve ni echec ;
+#   unk > 0                         => angle mort partiel : un namespace non mesure n'est pas une preuve ;
+#   sinon (ns > 0, ko = 0, unk = 0) => CHAQUE namespace decouvert est ok ou fixed => preuve positive ;
+#   aucune ligne de fin             => payload sans terme (wsl.exe sourd, bash casse) : NON MESURE.
+# Avant : "au moins un" namespace ok/fixed posait la preuve, meme a cote d'un namespace KO.
+$proxyLines = @((($proxyAliasOut | Out-String).Trim() -split "`r?`n") | Where-Object { $_ })
+foreach ($l in $proxyLines) { Log "  $l" }
+$proxyScanDone = $false
+foreach ($l in $proxyLines) {
+    if ($l -match "^proxy-alias-scan-done:ns=(\d+) ok=(\d+) fixed=(\d+) ko=(\d+) unk=(\d+)") {
+        $proxyScanDone = $true
+        $pNs = [int]$matches[1]; $pOk = [int]$matches[2]; $pFix = [int]$matches[3]
+        $pKo = [int]$matches[4]; $pUnk = [int]$matches[5]
+        if ($pKo -gt 0) {
+            $script:AliasKo = $true
+            if ($script:AliasKoDetail) { $script:AliasKoDetail += " ; " }
+            $script:AliasKoDetail += "proxy : $pKo namespace(s) sans sentinel valide apres reparation sur $pNs decouvert(s)"
+            Log "Scan proxy-alias : $pKo namespace(s) docker-desktop sans sentinel valide apres reparation (ns=$pNs ok=$pOk fixed=$pFix unk=$pUnk) -- preuve negative, sortie sans geste refusee (exit 11)" "ERR"
+        } elseif ($pNs -eq 0) {
+            Log "Scan proxy-alias : AUCUN namespace docker-desktop decouvert (ns=0) -- angle mort, ni preuve ni echec" "WARN"
+        } elseif ($pUnk -gt 0) {
+            Log "Scan proxy-alias : $pUnk namespace(s) non mesure(s) sur $pNs (ok=$pOk fixed=$pFix) -- pas une preuve" "WARN"
+        } else {
             $script:AliasVerified = $true
+            Log "Scan proxy-alias : les $pNs namespace(s) decouvert(s) resolvent l'alias (ok=$pOk fixed=$pFix) -- preuve positive du store" "OK"
         }
+        break
     }
+}
+if (-not $proxyScanDone) {
+    Log "Scan proxy-alias : aucune ligne de verdict (wsl.exe sourd ou payload interrompu) -- NON MESURE, ni preuve ni echec" "WARN"
 }
 
 if (-not (Test-Path $ComposePath)) {
@@ -549,6 +637,12 @@ if ($verdict.state -eq "healthy") {
     $collInsideClean = $collInsideStr -replace "[^0-9]", ""
     # Non entier = "NON MESURE", jamais 0 : un docker exec en echec ne vaut pas un compteur.
     if ($collInsideRc -ne 0 -or $collInsideClean -notmatch "^\d+$") {
+        # Maintenance #376 : une preuve NEGATIVE de l'alias passe avant "non mesure" -- c'est un
+        # defaut mesure, pas une absence de mesure.
+        if ($script:AliasKo) {
+            Log "qdrant healthy, compteur de collections ILLISIBLE (rc=$collInsideRc raw=$collInsideStr) et alias /srv/qdrant-e PROUVE KO ($($script:AliasKoDetail)) : refus, AUCUN compose down/up" "ERR"
+            FailExit -Code 11 -EventId 713 -Message "Alias /srv/qdrant-e prouve KO ($($script:AliasKoDetail)) alors que le conteneur est healthy et le compteur illisible. Aucun compose down/up (Maintenance #376)."
+        }
         if ($AliasVerified) {
             Log "qdrant healthy mais compteur de collections ILLISIBLE (rc=$collInsideRc raw=$collInsideStr) : sentinelle de l'alias VERIFIEE, le store est prouve bon -- AUCUN compose down/up" "WARN"
             exit 0
@@ -559,7 +653,18 @@ if ($verdict.state -eq "healthy") {
     $collInside = [int]$collInsideClean
     Log "qdrant voit $collInside collections (interne)"
     if ($collInside -ge 50) {
-        Log "Idempotent: qdrant deja sur les vraies donnees, skip restart" "OK"
+        # Maintenance #376 : la sortie "sans geste" exige la preuve de l'alias. Un alias prouve KO
+        # passe avant "non mesure" (defaut mesure) et interdit la sortie OK : le prochain compose up
+        # binderait le rootfs.
+        if ($script:AliasKo) {
+            Log "qdrant healthy avec $collInside collections, MAIS alias /srv/qdrant-e PROUVE KO ($($script:AliasKoDetail)) : sortie idempotente refusee, aucun geste" "ERR"
+            FailExit -Code 11 -EventId 713 -Message "qdrant healthy avec $collInside collections, mais alias /srv/qdrant-e prouve KO ($($script:AliasKoDetail)) : le prochain compose up binderait le rootfs. Aucun geste (Maintenance #376)."
+        }
+        if (-not $AliasVerified) {
+            Log "qdrant healthy avec $collInside collections, mais alias /srv/qdrant-e NON MESURE dans ce run : sortie idempotente refusee (pas une preuve), aucun geste" "WARN"
+            FailExit -Code 10 -EventId 714 -Message "qdrant healthy avec $collInside collections, mais alias /srv/qdrant-e non mesure (sonde sourde, scan sans verdict ou aucun namespace decouvert) : aucun geste sur une mesure manquante (Maintenance #376)."
+        }
+        Log "Idempotent: qdrant deja sur les vraies donnees, alias verifie, skip restart" "OK"
         exit 0
     }
     # Preuve POSITIVE : le conteneur voit bien un store presque vide -> recreate voulu.
@@ -674,6 +779,12 @@ for ($i = 0; $i -lt 60; $i++) {
     if ((($h | Out-String).Trim()) -eq "healthy") { $healthy = $true; break }
 }
 if ($healthy) {
+    # Maintenance #376 : le conteneur est reparti, mais un alias prouve KO garde une consequence
+    # reelle (le prochain compose up binderait le rootfs) -- on le signale au lieu de sortir OK.
+    if ($script:AliasKo) {
+        Log "qdrant_production healthy apres recreate, MAIS alias /srv/qdrant-e PROUVE KO ($($script:AliasKoDetail)) : a reparer avant tout compose up suivant" "ERR"
+        FailExit -Code 11 -EventId 713 -Message "qdrant_production healthy apres recreate, mais alias /srv/qdrant-e prouve KO ($($script:AliasKoDetail)). Le store en service est bon (porte sentinel de l'entrypoint), l'alias ne l'est pas (Maintenance #376)."
+    }
     Log "qdrant_production healthy" "OK"
     exit 0
 } else {
