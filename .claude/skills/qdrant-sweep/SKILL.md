@@ -59,9 +59,32 @@ b) **KPI** : `roosync_search(action:"semantic", max_results:1, query:"qdrant dow
 
 Si fallback / `embedding_api_error` / rapport « sémantique cassée » circule : **décomposer** — épisode embedder vLLM po-2026:8004 (la plupart auto-résolus <10 min) ≠ crash ESM d'indexation MCP (la RECHERCHE reste verte) ≠ disque po-2026 ≠ Qdrant lui-même. Poster preuve + grille de lecture ; escalader roo-extensions si le code MCP est en cause. Attention : épisodes « proxy-only » (IIS) = backend :8004 reste 200 → NE PAS relancer Docker.
 
+## 3 bis. Data plane — incident du 23/11 (lecture seule, à chaque sweep tant que l'escalade est ouverte)
+
+**Vérité = trafic réel du client** : journal d'accès du conteneur, filtré sur la collection, sondes de lane exclues. Trois instruments versionnés (`myia_qdrant/scripts/diagnostics/`), lecture seule, stdin = journal :
+
+```bash
+docker logs qdrant_production --since 360m 2>&1 | python myia_qdrant/scripts/diagnostics/read_episodes.py roo_tasks_semantic_index      # défauts de lecture, fenêtre propre, par type
+docker logs qdrant_production --since 360m 2>&1 | python myia_qdrant/scripts/diagnostics/write_concurrency.py roo_tasks_semantic_index   # écritures, et service pendant les lentes
+docker logs qdrant_production 2>&1 | python myia_qdrant/scripts/diagnostics/query_idle_gap.py roo_tasks_semantic_index      # durée vecteur selon l'inactivité (journal COMPLET : n est petit)
+```
+
+**Critère de clôture** : 0 × 5xx ET 0 réponse > 5 s sur ≥ 60 min de trafic réel. Il se lit **avec la composition du trafic** :
+
+- **Le KPI sémantique du 3b est par construction une requête « froide »** (6 h entre deux sweeps). Sa latence mesure le coût à froid (mesuré le 29/11 : 5,31 s puis 18,18 s), pas un régime établi. Il prouve le chemin (`fallback_used: false`) ; il ne se lit pas comme une latence de régime.
+- **Une fenêtre propre sans requête vecteur ne prouve rien.** Mesuré sur 186 requêtes (dossier §10.31) : **6,8 % > 5 s** quand la requête vecteur précédente s'est terminée moins de 10 min avant, **66,7 %** à 10 min ou plus. La fenêtre « propre » de 361 min du 29/11 contenait 6 requêtes vecteur, dont 2 > 5 s.
+- **Les écritures > 5 s ne sont pas un arrêt global** (les rapides sont servies pendant les lentes au rythme attendu : ratio 1,01 sur 40 h) — mais elles comptent dans le critère.
+- **Aucun redémarrage** pour cette classe (mesuré inutile) ; **aucune requête vecteur de sonde** en dehors du KPI (une sonde est elle-même une charge froide).
+- **Escalades de plus de 48 h** : l'organe ne les lit plus (#5002). Un `[REPAIRED]` ne se poste **que si le critère est tenu** ; sinon **re-poster une escalade `[DEGRADED]` consolidée** (premier jeton, sans gras) et la **vérifier sur une passe de l'organe** (`ouverte myia-ai-01|qdrant`).
+- **Unités et horloges** : `VmSwap` est en kB — convertir par script (11 452 568 kB = 10,92 Gio), jamais de tête ; le journal de la nightly est en heure **locale**, le journal d'accès en **UTC**.
+
+Dossier : `myia_qdrant/docs/incidents/incident_20261123_merge_loop.md` (§10.31 pour la mesure par inactivité).
+
 ## 4. Backup
 
 Le log du jour (`myia_qdrant/backups/snapshot-logs/snapshot-backup-<yyyyMMdd>.log`) doit finir **"Backup done"** et contenir la ligne **orphan-cleanup**. Avant ~03:20, log absent = normal (schtask 03:17). Retry copie borné intégré (3×300 s, commit `38595c379`) ; en cas d'échec persistant, deux classes DriveFS connues : racine G: absente (pré-wait intégré) vs montée dégradée (retry la couvre). Jamais restaurer/dropper sans GO user.
+
+**Rétention du soir (keep=1, arbitrage user 17/11) — devoir de lane au sweep du soir ; aucune tâche planifiée ne la fait.** (1) `pwsh -File myia_qdrant/scripts/utilities/gdrive_sa_verify.ps1 -SnapshotName <nom> -ExpectedSizeBytes <o>` sur la copie du jour → doit rendre `SAVERIFY: OK`. (2) Dry-run `-RetentionOnly -WhatIf -LocalCopyDir '' -SharedPath 'G:\Mon Drive\Backups-Cloud'` (via un lanceur `pwsh -File`), sortie **postée sur le dashboard AVANT le geste** — sous `-WhatIf` le script n'écrit pas son journal. (3) La passe réelle. (4) `SAVERIFY` **dans les deux sens** : gardée = `OK` (rc 0), supprimée = `ABSENT server-side` (rc 2). Lancer par `pwsh -File`, jamais par un relais `-Command` (le code de sortie de l'enfant y était perdu, PR #81).
 
 ## 5. Watchdogs & reboots
 
@@ -90,4 +113,4 @@ Tout service dégradé, même hors-lane → escalade formelle **[ERROR]/[WARN] +
 
 ## 8. Clôture
 
-Synthèse **[DONE]** sur workspace-qdrant (condensation auto OK). Y consigner : deltas points, épisodes embeddings, état backup, cohérence DNS, escalades en attente ([ASK]s ouverts), état du cron (re-arm avant expiration ~7 j — prompt = « invoque le skill qdrant-sweep »).
+Synthèse **[DONE]** sur workspace-qdrant (condensation auto OK). Y consigner : deltas points, épisodes embeddings, état backup (et rétention du soir faite ou reportée), cohérence DNS, **état du data plane (§3 bis : lectures, part de requêtes vecteur « froides », écritures)**, escalades en attente ([ASK]s ouverts), état du cron (re-arm avant expiration ~7 j — prompt = « invoque le skill qdrant-sweep »).
