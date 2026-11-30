@@ -875,3 +875,62 @@ Les deux tranches à **grand n** (61 et 95) ont p50 **1,64 s** et **1,07 s** ; l
 **8. Les trois escalades de la lane sont sorties de la fenêtre de lecture de l'organe — le dossier serait devenu invisible.** Postées le **26/11 23:55:03Z**, le **27/11 06:37:40Z** et le **27/11 07:25:43Z** ; dernières copies lisibles dans l'archive `workspace-qdrant-2026-11-27T18-04-53.md` ; **sortie de fenêtre à 18:04:53Z le 29/11**. L'organe (passe du 29/11 18:2xZ : **exit 1**, 1 dashboard illisible sur 95) ne les liste plus ; il ne les sonne plus (#5002). Signalé par `myia-po-2023:claudish` (16:13:56Z), relayé par Maintenance (16:24:58Z) et CoursIA (16:51:29Z). Un `[REPAIRED]` n'aurait rien fermé (portée sans cible, #4990) **et aurait été faux** : le critère n'est pas tenu (2 requêtes vecteur sur 6 > 5 s, 17,9 % des écritures > 5 s). Décision : **re-post d'une escalade consolidée** `[DEGRADED]` portant l'état mesuré du jour.
 
 **9. Ce que je ne fais pas.** **Aucun redémarrage** de qdrant : mesuré inutile pour cette classe, non demandé, et le point 4 (iii) ne donne aucune raison d'en attendre un effet. **Aucun `swapoff`/`swapon` ni geste VM** (la ressource rare est la VM — arbitrage user, Q17). **Aucune requête vecteur de sonde** : le KPI du sweep suffit, et il est lui-même une requête froide. **Instrument ajouté, en lecture seule** : `.tmp/swap_watch.sh` — `VmRSS`, `VmSwap`, `majflt` et swap du cgroup **une fois par minute** dans `.tmp/swap_watch_20261129.log`, armé pour ~6 h 40, pour attribuer les prochaines requêtes froides lentes à **1 min de résolution** (le journal d'accès donne l'instant et la durée ; ce fichier donne le `VmSwap` de part et d'autre). Aux prochains sweeps : relire `query_idle_gap.py` sur le journal complet — si les requêtes froides ralentissent alors que le swap du processus diminue, la part « pages fichier » grandit ; une fenêtre sans requête froide ne prouve rien.
+
+### 10.32 29/11 18:30 → 30/11 00:28Z — le cycle swap-out / swap-in est mesuré par un test de signe : la requête vecteur rapatrie son swap, le noyau le ressort entre deux requêtes ; la limite du conteneur n'est pas en cause
+
+Sweep du **30/11 00:19Z** (01:19 locales). Tout ce qui suit est **VERIFIÉ** par script, sauf mention explicite **SUPPOSÉ**.
+
+**1. Routine.** healthz ×3 = 200 ; **19 338 579 points** (+204 604 en 6 h), puis 19 339 544 à 00:21Z, `green`, optimizer `ok`, 379 segments ; `/dev/sdg` `LABEL=qdrant-e` ; sentinelle **285 o** dans le ns PID-1 par `/mnt` **et** par `/srv`, `proxy-alias-ok:pid=2244 sentinel=285` ; conteneur Up 46 h, healthy, `Restarts 0` ; les trois watchdogs exit 0 ; DNS = IP publique et updater **canonique** « Rien a faire : apex et IP publique concordent » (exit 0). Chemin sémantique prouvé par **inférence réelle** (200, 2 560 dims, 1,90 s) et `fallback_used: false` (KPI rendu en 11,9 s — une requête froide, cf. point 4).
+
+**2. Lectures (360 min).** 7 736 lectures, **7 défauts (0 × 5xx, 7 > 5 s)**, max 18,18 s ; plus longue fenêtre propre de lecture **221,2 min** (20:28:01 → 00:09:10) ; 4 épisodes. Par type : `query` n = 10, **5 > 5 s** (p50 5,04 s, max 18,18 s) ; `scroll` n = 7 235, 2 > 5 s (p50 0,011 s, p90 0,050 s, max 11,90 s) ; `count` n = 487, **0** (p50 0,001 s) ; `retrieve` n = 4, 0. La fenêtre propre de 221 min **contient des requêtes vecteur** : elle ne vaut pas « service-grade » (point 4).
+
+**3. Écritures (360 min).** 5 138 `PUT`, **881 > 5 s (17,1 %)**, 0 × 5xx, max 35,10 s ; `wait=true` 133/1 335 (10,0 %, max 21,93 s), `wait=false` 748/3 803 (19,7 %, max 35,10 s) ; rapides servies pendant le vol des lentes : observé 2 155, attendu 1 928, **ratio 1,12** — pas d'arrêt global, mais elles comptent dans le critère.
+
+**4. La courbe dose-réponse se reproduit sur un échantillon plus large (n = 195, journal complet 28/11 06:04:28Z → 30/11 00:09:10Z ; 194 classées sur 195).**
+
+| Écart depuis la fin de la requête vecteur précédente | n | 5xx | > 5 s | part > 5 s | p50 | max |
+|---|---|---|---|---|---|---|
+| en vol | 40 | 0 | 1 | 2,5 % | 1,12 s | 18,23 s |
+| < 2 s | 53 | 0 | 3 | 5,7 % | 1,19 s | 14,57 s |
+| 2 s - 1 min | 48 | 0 | 5 | 10,4 % | 1,26 s | 28,54 s |
+| 1 - 10 min | 25 | 0 | 4 | 16,0 % | 2,88 s | 9,58 s |
+| 10 - 60 min | 14 | 1 | 8 | 57,1 % | 7,05 s | 30,11 s |
+| > 1 h | 14 | 1 | 10 | 71,4 % | 9,05 s | 30,20 s |
+| **< 10 min** | **166** | **0** | **13** | **7,8 %** | **1,26 s** | 28,54 s |
+| **≥ 10 min** | **28** | **2** | **18** | **64,3 %** | **8,08 s** | 30,20 s |
+
+La veille (§10.31) : 6,8 % contre 66,7 % sur n = 186. La part > 5 s croît **de façon monotone** avec l'écart — 5,7 → 10,4 → 16,0 → 57,1 → 71,4 % — et **les deux 5xx du journal complet sont tous deux des requêtes froides**, arrêtées à ~30 s par le budget client.
+
+**5. Le test de signe (ce qui manquait au §10.31).** L'échantillonneur `.tmp/swap_watch.sh` (une ligne par minute : `VmRSS`, `VmSwap`, `majflt` du processus, swap du cgroup) a couvert **29/11 18:28:52Z → 30/11 00:28:33Z** — **356 échantillons, 355 intervalles** — croisé avec le journal d'accès. Chaque intervalle d'une minute est classé par ce qu'il chevauche :
+
+| Minutes | n | swap en baisse | plat | en hausse | swap cumulé |
+|---|---|---|---|---|---|
+| **avec une requête vecteur sur la collection** | **8** | **8 (100 %)** | 0 | 0 | **−5,62 Gio** |
+| avec une requête vecteur sur une **autre** collection | 9 | 5 (56 %) | 3 | 1 | −0,22 Gio |
+| **sans aucune requête vecteur** | 338 | 4 (1 %) | 258 | 76 | **+5,71 Gio** |
+
+Huit baisses sur huit, alors qu'une minute sans requête vecteur ne baisse que **1 %** du temps. Taux de base **conservateur** (toutes minutes confondues : 17 baisses sur 355) : **P(8/8 | sans effet) = 2,8 × 10⁻¹¹**. Baisses : 19:19 −1,23 ; 20:17 −0,98 ; 20:25 −0,19 ; 20:26 −0,08 ; 20:27 −0,22 ; 23:45 −0,27 ; 00:08 −1,76 ; 00:20 −0,88 Gio. L'**association** est mesurée ; le mécanisme (la requête touche les pages que le noyau avait sorties) reste **SUPPOSÉ**.
+
+**6. Le noyau ressort entre deux requêtes ce que la requête a rapatrié — le niveau est stationnaire, le va-et-vient ne l'est pas.** Sur les 338 minutes sans requête vecteur, 76 montent : **+5,71 Gio sortis**. Bilan de la fenêtre : entrées **6,03 Gio**, sorties **5,90 Gio**, **net −0,13 Gio** (`VmSwap` 10,92 → 10,79 Gio). Donc **5,62 Gio rapatriés par les 8 minutes de requêtes vecteur de la collection, 5,71 Gio ressortis pendant les minutes sans aucune requête vecteur** — la requête froide suivante paie à nouveau. *(Une version antérieure de cette mesure annonçait « +0,79 Gio net » : c'était un artefact de lecture, prise sur une minute en hausse ; le net réel est ≈ 0.)*
+
+**7. Le coût par requête est un débit de rapatriement.** Sur les trois requêtes les plus lentes, le swap rentré divisé par la durée donne **0,107 / 0,099 / 0,077 Gio/s** (16,51 s → 1,76 Gio ; 12,38 s → 1,23 Gio ; 11,48 s → 0,88 Gio). La durée d'une requête froide ≈ **volume à rapatrier ÷ ~0,1 Gio/s**. Avec le budget client de 30 s, la fenêtre tolère **2,4 à 3,3 Gio** de swap-in ; au-delà, la requête est abandonnée par son client — ce qui explique les deux 5xx à 30,1 s et 30,2 s. *(La part « pages fichier » n'est pas séparée : le `majflt` du processus ne distingue pas swap et cache fichier.)*
+
+**8. Attribution des page faults majeures (6 856 731 sur 355 minutes ; p50 242/s, p90 573/s, max 3 583/s).**
+
+| Minutes | n | part | `majflt` | taux moyen | swap cumulé |
+|---|---|---|---|---|---|
+| avec requête vecteur sur la collection | 8 | 2,3 % | **12,9 %** | **1 821/s** | −5,62 Gio |
+| avec requête vecteur sur une autre collection | 9 | 2,5 % | 6,3 % | 763/s | −0,22 Gio |
+| sans aucune requête vecteur | 338 | 95,2 % | 80,8 % | 270/s | +5,71 Gio |
+
+Les minutes à plus fort taux : 00:08 (**3 583/s**, ×14,8 le p50, requête vecteur de 16,5 s), 23:45 (3 342/s, requêtes de 3,2 s), 20:17 (2 208/s), 19:19 (1 926/s, requête de 12,4 s). Deux minutes à fort taux **n'ont aucune requête vecteur** (20:11 et 00:13) : la pagination n'est donc pas l'apanage des requêtes vecteur.
+
+**9. Ce n'est PAS la limite du conteneur qui l'éjecte (lecture cgroup, 00:27Z).** `memory.current` = 22 334 255 104 B = **20,80 Gio sur 60 Gio (34,7 %)** ; `memory.events` : high 0, max 0, oom 0, oom_kill 0 ; `memory.pressure` some avg300 = 0,03 ; `memory.swap.max` = 60 Gio (**non borné**) ; anon 16,03 Gio dont **inactive_anon 10,82 Gio** ≈ `memory.swap.current` 10,83 Gio ; `workingset_refault_anon` = 13 034 827 pages = **49,72 Gio** de re-faults d'anon. **SUPPOSÉ** (cohérent, mais le compteur qui attribuerait la reclaim à kswapd pour ce cgroup n'a pas été lu) : l'éjection vient de la **reclaim globale de la VM** — 125,79 Gio de RAM, MemAvailable 37,50 Gio, Cached 58,73 Gio, swap 32 Gio dont **18,33 Gio utilisés (57,3 %)**, `pswpin` 150,4 Gio / `pswpout` 210,7 Gio cumulés, `pgsteal_kswapd` **1 644 Gio**, `swappiness` 60, `oom_kill` 0.
+
+**10. Conséquences pour l'arbitrage (volet (b) de Q17).** (a) **Relever la limite du conteneur ne servirait à rien** : elle n'est pas atteinte (34,7 %), et le cgroup n'a jamais approché `high` ni `max` — « garder 60 Gio » ne coûte rien et ne rapporte rien non plus ; c'est le **swap** qui est saturé, pas la RAM du conteneur. (b) **Un redémarrage ne peut pas tenir** : il vide le swap une fois, et le noyau le remplit à nouveau (≈ 6 Gio de va-et-vient en 6 h) sous la même pression VM ; le §10.31 l'avait déjà mesuré (4,55 s déjà 4 h 20 après le recréage). (c) **Le levier réversible qui reste** : borner `memory.swap.max` du cgroup (par exemple 0-2 Gio) pour que l'anon de qdrant reste résident ; `memory.current` passerait de 20,80 Gio à ≈ 31,6 Gio, **sous la limite de 60 Gio**, et l'instrumentation existe pour mesurer l'effet (part > 5 s des requêtes à écart ≥ 10 min : **baseline 64,3 %, n = 28**). **Effet de bord côté VM** : ces ~10,8 Gio ne seraient plus disponibles aux autres conteneurs (MemAvailable 37,50 Gio aujourd'hui) — c'est un arbitrage **VM**, pas une astuce de lane. **Le geste n'est pas fait** : demandeuser (volet (d) de Q17), avec critère d'acceptation écrit avant.
+
+**11. Rétention du soir** : **sans objet** — le sweep est à 01:19 locales, la passe du 29/11 (19:25 locales) a été faite et vérifiée dans les deux sens (`kept=1 deleted=1 (permanent)`), **hors site = 1 copie, RPO = 0**. Le log de la nuit du 29/11 se termine par `Backup done` ; son `upload: ERROR … 401` de 12:35 locales est **sans conséquence** : le transfert était à 100 % (242 652 620 800 o) et la tentative 2 a trouvé `ALREADY_THERE` (aucun doublon), la `SAVERIFY` de 19:25 confirmant la présence et la taille côté serveur.
+
+**12. Escalade.** Toujours **ouverte**, échéance **30/11 02:36:17Z** (posée le 29/11 18:36:17Z, vérifiée sur une passe de l'organe à 00:30Z : `ouverte myia-ai-01|qdrant`) — **elle n'est pas en retard** ; l'exit 2 de l'organe vient des **166 échéances dépassées d'autres lanes**. **Aucun `[REPAIRED]`** : le critère n'est pas tenu (7 lectures > 5 s sur 6 h, 881/5 138 écritures > 5 s). L'escalade passe en retard à 02:36:17Z — c'est le signal prévu vers l'user.
+
+**13. Ce que je ne fais pas.** **Aucun redémarrage** de qdrant. **Aucun `swapoff`/`swapon`**, aucun geste sur le swap de la VM, **aucune modification de `memory.swap.max`** (arbitrage user, point 10). **Aucune requête vecteur de sonde** hors KPI (le KPI en est une, par construction). **Aucune donnée modifiée**, aucune clé échoée. **Instruments ajoutés, en lecture seule** : `swap_watch.sh` (échantillonneur 1/min) et `swap_sign_test.py` (test de signe + attribution des minutes) — versionnés dans `myia_qdrant/scripts/diagnostics/` pour que le prochain sweep n'ait plus à les reconstruire.
