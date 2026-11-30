@@ -78,6 +78,19 @@ docker logs qdrant_production 2>&1 | python myia_qdrant/scripts/diagnostics/quer
 - **Escalades de plus de 48 h** : l'organe ne les lit plus (#5002). Un `[REPAIRED]` ne se poste **que si le critère est tenu** ; sinon **re-poster une escalade `[DEGRADED]` consolidée** (premier jeton, sans gras) et la **vérifier sur une passe de l'organe** (`ouverte myia-ai-01|qdrant`).
 - **Unités et horloges** : `VmSwap` est en kB — convertir par script (11 452 568 kB = 10,92 Gio), jamais de tête ; le journal de la nightly est en heure **locale**, le journal d'accès en **UTC**.
 
+**Swap et page faults (mesuré le 30/11, dossier §10.32) — deux instruments versionnés, lecture seule :**
+
+```bash
+bash myia_qdrant/scripts/diagnostics/swap_watch.sh d:/qdrant/.tmp/swap_watch_$(date -u +%Y%m%d).log 24000   # 1 ligne/min, ~6 h 40
+python myia_qdrant/scripts/diagnostics/swap_sign_test.py roo_tasks_semantic_index <journal d'acces> <fichier swap_watch> [AAAA-MM-JJ]
+```
+
+- **Une requête vecteur froide se paie en swap-in** : mesuré, **8 minutes sur 8 avec requête vecteur font baisser le swap du processus** (−5,62 Gio) contre 1 % des minutes sans requête ; P(8/8 | sans effet) = 2,8 × 10⁻¹¹. Le débit de rapatriement mesuré est **~0,10 Gio/s** (0,099 / 0,107 / 0,077 sur les trois requêtes les plus lentes) : durée ≈ volume à rapatrier ÷ 0,1. Le budget client de 30 s tolère **2,4 à 3,3 Gio** — au-delà, abandon par le client (les deux 5xx du journal).
+- **Le noyau ressort entre deux requêtes** ce que la requête a rapatrié : entrées 6,03 Gio / sorties 5,90 Gio / **net −0,13 Gio** sur 6 h. Un restart ne peut donc pas tenir (il vide le swap une fois).
+- **La limite du conteneur n'est PAS la contrainte** : `memory.current` = 20,80 Gio sur 60 Gio (34,7 %), `memory.events` high/max/oom = **0**, `memory.pressure` ≈ 0, `memory.swap.max` non borné. C'est le **swap de la VM** qui est saturé (18,33 Gio sur 32, `swappiness` 60, `pgsteal_kswapd` 1 644 Gio). **Relever la limite du conteneur ne servirait à rien.**
+- **Discipline de lecture** : ne jamais conclure sur le net du swap lu sur une seule minute (un `tail` pris sur une minute en hausse a fait annoncer « +0,79 Gio net » là où le net est ≈ 0) — sommer les intervalles par script.
+- **Levier proposé, NON appliqué** : borner `memory.swap.max` du cgroup (0-2 Gio) pour garder l'anon résident (`memory.current` 20,80 → ≈ 31,6 Gio, sous 60 Gio). **Effet de bord VM** : ~10,8 Gio retirés aux autres conteneurs ⇒ **arbitrage user** (volet (d) de Q17), critère d'acceptation écrit avant le geste.
+
 Dossier : `myia_qdrant/docs/incidents/incident_20261123_merge_loop.md` (§10.31 pour la mesure par inactivité).
 
 ## 4. Backup
