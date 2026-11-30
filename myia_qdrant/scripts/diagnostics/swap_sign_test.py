@@ -18,6 +18,8 @@ SW = re.compile(r'^(?:(\d{4}-\d\d-\d\d)T)?(\d\d):(\d\d):(\d\d)Z\s+VmRSS=(\d+)\s+
 K = 1024.0 * 1024.0
 FLAT = 0.005  # Gio : en dessous, la minute est "plate"
 
+if len(sys.argv) < 4:
+    sys.exit(__doc__)
 coll, log_path, sw_path = sys.argv[1], sys.argv[2], sys.argv[3]
 # 4e argument (facultatif) : jour de depart AAAA-MM-JJ, requis pour un fichier de l'ancien format HH:MM:SSZ
 START_DAY = sys.argv[4] if len(sys.argv) > 4 else None
