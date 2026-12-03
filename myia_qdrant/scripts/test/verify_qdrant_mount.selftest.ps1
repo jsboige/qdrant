@@ -11,6 +11,9 @@
 # Scenarios are built by wrapping the fake wsl.exe/docker.exe, never by editing the guard.
 #
 # Tests A-F requested by Maintenance#380 + healthy baseline, UNMOUNTED, wrong label, empty label.
+# Tests K1-K13 (roo-extensions#2450 point 1): pause while a WSL backup holds the marker file.
+# The marker is a fixture under .tmp (never the real one); Get-Process / Get-CimInstance are
+# faked like wsl.exe/docker.exe, except K1/K8 which read the REAL current process.
 # Exit code = number of failures. Run under BOTH powershell.exe (5.1, production) and pwsh.
 param(
     [string]$Guard = (Join-Path $PSScriptRoot '..\host\verify_qdrant_mount.ps1')
@@ -34,6 +37,9 @@ $blindRaw = -join ('Wsl/Service/0x8007274c Une tentative de connexion a echoue.'
 $stateDir = Join-Path $PSScriptRoot '..\..\..\.tmp\verify-selftest'
 New-Item -ItemType Directory -Path $stateDir -Force | Out-Null
 $stateFile = Join-Path $stateDir 'qdrant-mount-state.json'
+$markerFile = Join-Path $stateDir 'wsl-backup-docker-down.marker'
+$seenFile = Join-Path $stateDir 'backup-marker-ignored.seen'
+$selfStart = (Microsoft.PowerShell.Management\Get-Process -Id $PID).StartTime
 
 # The guard body, minus the functions replaced below, exits turned into throws.
 $body = $text
@@ -57,6 +63,7 @@ function NotifyEvent { param([int]$EventId, [string]$Type = 'ERROR', [string]$Me
 # Fake commands: exactly the same call shapes as the guard uses.
 $script:Mode = ''
 function wsl.exe {
+    $script:WslCalls++
     switch ($script:Mode) {
         'blind' { $global:LASTEXITCODE = -1; $script:Blind }
         'unmounted' { $global:LASTEXITCODE = 0; @('PROBE_RAN', 'UNMOUNTED') }
@@ -72,6 +79,7 @@ function wsl.exe {
     }
 }
 function docker.exe {
+    $script:DockerCalls++
     $a = ($args -join ' ')
     if ($a -match '^inspect') {
         switch ($script:Docker) {
@@ -86,6 +94,21 @@ function docker.exe {
         $global:LASTEXITCODE = 0
         if ($a -match 'wc -l') { $script:Coll } elseif ($a -match 'df ') { if ($script:Docker -eq 'drift-device') { '/dev/sde' } else { '/dev/sdd' } }
     }
+}
+# 'real' = the real cmdlet on the pid written in the marker; 'none' = no such process;
+# otherwise the fake process object built for the case.
+function Get-Process {
+    [CmdletBinding()] param([int]$Id)
+    if ($script:Proc -eq 'real') { return (Microsoft.PowerShell.Management\Get-Process -Id $Id -ErrorAction SilentlyContinue) }
+    if ($script:Proc -eq 'none') { return }
+    return $script:Proc
+}
+# One unrelated wsl.exe is always listed, so the --export filter is exercised.
+function Get-CimInstance {
+    [CmdletBinding()] param([string]$ClassName, [string]$Filter, [int]$OperationTimeoutSec)
+    $script:CimCalls++
+    [pscustomobject]@{ Name = 'wsl.exe'; CommandLine = 'wsl.exe -d Ubuntu -- echo hello' }
+    if ($script:Orphan) { [pscustomobject]@{ Name = 'wsl.exe'; CommandLine = 'wsl.exe --export Ubuntu F:\Backups\WSL-staging\Ubuntu.tar' } }
 }
 
 $cases = @(
@@ -104,24 +127,61 @@ $cases = @(
     @{ Id = 'H';  mode = 'unmounted'; docker = 'healthy'; coll = '118'; prev = 0; exit = 1; trig = 1; note = 'Linux repond UNMOUNTED => vraie derive' },
     @{ Id = 'I';  mode = 'wrong-label'; docker = 'healthy'; coll = '118'; prev = 0; exit = 2; trig = 1; note = 'label different => derive' },
     @{ Id = 'J';  mode = 'empty-label'; docker = 'healthy'; coll = '118'; prev = 0; exit = 0; trig = 0; status = 'OK_DOCKER_PROOF'; note = 'blkid sans reponse = ILLISIBLE ; la preuve Docker tranche : pas de derive' },
-    @{ Id = 'J2'; mode = 'empty-label'; docker = 'bad-exec'; coll = ''; prev = 0; exit = 5; trig = 0; note = 'blkid sans reponse + Docker illisible => PROBE_ERROR, jamais DRIFT_WRONG_LABEL' }
+    @{ Id = 'J2'; mode = 'empty-label'; docker = 'bad-exec'; coll = ''; prev = 0; exit = 5; trig = 0; note = 'blkid sans reponse + Docker illisible => PROBE_ERROR, jamais DRIFT_WRONG_LABEL' },
+    # --- #2450 point 1 : marqueur de sauvegarde WSL ---
+    @{ Id = 'K1';  mode = 'unmounted'; docker = 'healthy'; coll = '118'; prev = 0; exit = 6; trig = 0; status = 'PAUSED_BACKUP'; marker = 'self'; age = 0; proc = 'real'; calls0 = $true; pause = 1; note = "l'incident : backup vivant (pid reel) + Linux dirait UNMOUNTED => pause, 0 sonde, 0 remediation" },
+    @{ Id = 'K2';  mode = 'healthy'; docker = 'absent'; coll = ''; prev = 0; exit = 6; trig = 0; status = 'PAUSED_BACKUP'; marker = 'fake'; age = 1; proc = 'ps-before'; calls0 = $true; pause = 1; note = 'Docker quitte par le backup : pas de code 9, pas de compose up' },
+    @{ Id = 'K3';  mode = 'unmounted'; docker = 'healthy'; coll = '118'; prev = 0; exit = 1; trig = 1; marker = 'fake'; age = 1; proc = 'none'; orphan = $false; ignored = 1; note = 'pid mort, aucun export : marqueur perime signale, remediation normale' },
+    @{ Id = 'K4';  mode = 'unmounted'; docker = 'healthy'; coll = '118'; prev = 0; exit = 6; trig = 0; status = 'PAUSED_BACKUP'; marker = 'fake'; age = 1; proc = 'none'; orphan = $true; calls0 = $true; pause = 1; note = 'pid mort mais wsl.exe --export vivant => pause' },
+    @{ Id = 'K5';  mode = 'unmounted'; docker = 'healthy'; coll = '118'; prev = 0; exit = 6; trig = 0; status = 'PAUSED_BACKUP'; marker = 'nopid'; age = 1; calls0 = $true; pause = 1; note = 'marqueur sans pid, frais => pause' },
+    @{ Id = 'K6';  mode = 'healthy'; docker = 'healthy'; coll = '118'; prev = 0; exit = 0; trig = 0; status = 'OK'; marker = 'nopid'; age = 780; ignored = 1; note = 'marqueur sans pid de 13 h : plafond, sondes normales' },
+    @{ Id = 'K7';  mode = 'healthy'; docker = 'healthy'; coll = '118'; prev = 0; exit = 0; trig = 0; status = 'OK'; marker = 'fake'; age = 1; proc = 'other-before'; orphan = $false; ignored = 1; note = 'pid vivant mais pas powershell/pwsh : pas le backup' },
+    @{ Id = 'K8';  mode = 'unmounted'; docker = 'healthy'; coll = '118'; prev = 0; exit = 1; trig = 1; marker = 'self'; age = 'before-proc'; proc = 'real'; orphan = $false; ignored = 1; note = 'pid recycle (processus reel ne APRES le marqueur) : pas de pause' },
+    @{ Id = 'K9';  mode = 'unmounted'; docker = 'healthy'; coll = '118'; prev = 0; exit = 1; trig = 1; marker = 'fake'; age = 780; proc = 'ps-before'; ignored = 1; note = 'pid vivant mais marqueur de 13 h : plafond, remediation normale' },
+    @{ Id = 'K10'; mode = 'healthy'; docker = 'healthy'; coll = '118'; prev = 0; prevStatus = 'PAUSED_BACKUP'; exit = 0; trig = 0; status = 'OK'; reprise = 1; note = 'marqueur retire apres une pause : REPRISE journalisee une fois' },
+    @{ Id = 'K11'; mode = 'unmounted'; docker = 'healthy'; coll = '118'; prev = 0; prevStatus = 'PAUSED_BACKUP'; exit = 6; trig = 0; status = 'PAUSED_BACKUP'; marker = 'fake'; age = 30; proc = 'ps-before'; calls0 = $true; pause = 0; note = 'pause deja en cours : aucune nouvelle ligne PAUSE (une ligne par transition)' },
+    @{ Id = 'K12'; mode = 'healthy'; docker = 'healthy'; coll = '118'; prev = 2; exit = 6; trig = 0; status = 'PAUSED_BACKUP'; marker = 'fake'; age = 1; proc = 'ps-before'; calls0 = $true; pause = 1; streak = 2; note = 'la pause conserve la serie de sondes aveugles (2), sans l incrementer' },
+    @{ Id = 'K13'; mode = 'unmounted'; docker = 'healthy'; coll = '118'; prev = 0; exit = 1; trig = 1; marker = 'fake'; age = 1; proc = 'none'; orphan = $false; seenPre = $true; ignored = 0; note = 'marqueur perime deja signale : pas de seconde ligne IGNORE' }
 )
 
 foreach ($c in $cases) {
     $script:Mode = $c.mode; $script:Docker = $c.docker; $script:Coll = $c.coll
     $script:Blind = $blindRaw
     $script:Logs = @(); $script:Triggers = @(); $script:Events = @(); $script:State = $null
+    $script:WslCalls = 0; $script:DockerCalls = 0; $script:CimCalls = 0
+    $script:Orphan = [bool]$c.orphan; $script:Proc = 'none'
     $rc = 0; $thrown = ''
     # The streak of consecutive blind probes is carried by the state file, as in the real task.
     if (Test-Path $stateFile) { Remove-Item $stateFile -Force }
-    if ($c.prev -gt 0) {
-        [IO.File]::WriteAllText($stateFile, (@{ timestamp = '2026-11-24T00:00:00'; exit_code = 5; status = 'PROBE_ERROR'; details = @{ probe_error_streak = $c.prev } } | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
+    if ($c.prev -gt 0 -or $c.prevStatus) {
+        $pStatus = 'PROBE_ERROR'; if ($c.prevStatus) { $pStatus = $c.prevStatus }
+        $pDetails = @{}; if ($c.prev -gt 0) { $pDetails = @{ probe_error_streak = $c.prev } }
+        [IO.File]::WriteAllText($stateFile, (@{ timestamp = '2026-11-24T00:00:00'; exit_code = 5; status = $pStatus; details = $pDetails } | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
+    }
+    # Backup marker fixture (same line format as backup_ubuntu_distro.ps1).
+    if (Test-Path $markerFile) { Remove-Item $markerFile -Force }
+    if (Test-Path $seenFile) { Remove-Item $seenFile -Force }
+    if ($c.marker) {
+        $lines = @('backup=2026-12-01T02:00:00Z', 'host=selftest', 'task=Backup-Ubuntu-WSL', 'distro=Ubuntu')
+        if ($c.marker -eq 'self') { $lines += "pid=$PID" } elseif ($c.marker -eq 'fake') { $lines += 'pid=424242' }
+        [IO.File]::WriteAllText($markerFile, (($lines -join "`r`n") + "`r`n"), [Text.UTF8Encoding]::new($false))
+        # proc='real' points at THIS test process: its marker must be written after it was born
+        # (age 0), as the backup writes it, otherwise the guard rightly reads a recycled pid (K8).
+        if ($c.age -eq 'before-proc') { $mtime = $selfStart.AddMinutes(-5) } else { $mtime = (Get-Date).AddMinutes(-[double]$c.age) }
+        (Get-Item -LiteralPath $markerFile).LastWriteTime = $mtime
+        switch ($c.proc) {
+            'real' { $script:Proc = 'real' }
+            'ps-before' { $script:Proc = [pscustomobject]@{ Id = 424242; ProcessName = 'powershell'; StartTime = $mtime.AddMinutes(-1) } }
+            'other-before' { $script:Proc = [pscustomobject]@{ Id = 424242; ProcessName = 'notepad'; StartTime = $mtime.AddMinutes(-1) } }
+            default { $script:Proc = 'none' }
+        }
+        if ($c.seenPre) { [IO.File]::WriteAllText($seenFile, [string](Get-Item -LiteralPath $markerFile).LastWriteTimeUtc.Ticks) }
     }
     $argMap = @{
         Distro = 'Ubuntu'; MountPoint = '/mnt/qdrant-e'; ExpectedLabel = 'qdrant-e'
         MinCollections = 50; Container = 'qdrant_production'; Remediate = $true
         CooldownMinutes = 15; SelfTimeoutSeconds = 0; ProbeErrorEscalateAfter = 3
-        LogDir = $stateDir
+        LogDir = $stateDir; BackupMarkerPath = $markerFile; BackupMarkerMaxHours = 12
     }
     $sb = [ScriptBlock]::Create($body)
     try {
@@ -141,9 +201,24 @@ foreach ($c in $cases) {
     foreach ($k in 'label', 'device', 'container_device', 'ubuntu_device', 'collections_seen') {
         if ($script:State -and "$($script:State.data[$k])" -match '(tentative de connexion|Wsl/Service)') { $ok = $false }
     }
-    Write-Host ("[{0,-3}] exit={1,3} triggers={2} escalade={3} -> {4} ({5})" -f $c.Id, $rc, $script:Triggers.Count, $esc, $(if ($ok) { 'PASS' } else { 'FAIL' }), $c.note)
+    # #2450 : transitions journalisees (0 par defaut : sans marqueur, aucune ligne de pause).
+    $nPause = @($script:Logs | Where-Object { $_ -match 'PAUSE : sauvegarde' }).Count
+    $nReprise = @($script:Logs | Where-Object { $_ -match 'REPRISE : fin de la pause' }).Count
+    $nIgnored = @($script:Logs | Where-Object { $_ -match 'Marqueur de sauvegarde IGNORE' }).Count
+    $expPause = 0; if ($null -ne $c.pause) { $expPause = [int]$c.pause }
+    $expReprise = 0; if ($null -ne $c.reprise) { $expReprise = [int]$c.reprise }
+    $expIgnored = 0; if ($null -ne $c.ignored) { $expIgnored = [int]$c.ignored }
+    $ok = $ok -and ($nPause -eq $expPause) -and ($nReprise -eq $expReprise) -and ($nIgnored -eq $expIgnored)
+    # A pause must not touch wsl.exe (it would restart the VM) nor docker.
+    if ($c.calls0 -and ($script:WslCalls -ne 0 -or $script:DockerCalls -ne 0)) { $ok = $false }
+    # Anti-vacuity: a case that resumes the probes must really have called wsl.exe.
+    if (-not $c.calls0 -and $rc -ne 6 -and $script:WslCalls -eq 0) { $ok = $false }
+    if ($null -ne $c.streak -and -not ($script:State -and $script:State.data['probe_error_streak'] -eq $c.streak)) { $ok = $false }
+    Write-Host ("[{0,-3}] exit={1,3} triggers={2} escalade={3} wsl={4} docker={5} pause={6} reprise={7} ignore={8} -> {9} ({10})" -f $c.Id, $rc, $script:Triggers.Count, $esc, $script:WslCalls, $script:DockerCalls, $nPause, $nReprise, $nIgnored, $(if ($ok) { 'PASS' } else { 'FAIL' }), $c.note)
     if (-not $ok) { $fail++; $script:Logs | Select-Object -Last 8 | ForEach-Object { Write-Host "      $_" } }
-    else { $script:Logs | Where-Object { $_ -match 'PROBE_ERROR|OK:|DRIFT|container|Docker prouve' } | ForEach-Object { Write-Host "      $_" } }
+    else { $script:Logs | Where-Object { $_ -match 'PROBE_ERROR|OK:|DRIFT|container|Docker prouve|PAUSE|REPRISE|IGNORE' } | ForEach-Object { Write-Host "      $_" } }
 }
-Write-Host "RESULTAT ($($PSVersionTable.PSVersion)) : $(if ($fail -eq 0) { 'TOUT PASS' } else { "$fail ECHEC(S)" })"
+if (Test-Path $markerFile) { Remove-Item $markerFile -Force }
+if (Test-Path $seenFile) { Remove-Item $seenFile -Force }
+Write-Host "RESULTAT ($($PSVersionTable.PSVersion)) : $(if ($fail -eq 0) { 'TOUT PASS' } else { "$fail ECHEC(S)" }) sur $($cases.Count) cas"
 exit $fail

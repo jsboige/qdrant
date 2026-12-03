@@ -54,8 +54,31 @@
       5   = ETAT INCONNU : wsl.exe n'a pas execute la commande Linux, ou une valeur est
             illisible, ou Docker est injoignable. AUCUNE remediation, a aucun rang de la
             serie ; une ligne ESCALADE quand la serie atteint ProbeErrorEscalateAfter
+      6   = PAUSE declaree : une sauvegarde WSL est en cours (marqueur $BackupMarkerPath).
+            AUCUNE sonde wsl.exe/docker, AUCUNE remediation. Ce n'est ni un OK ni une derive.
       9   = conteneur absent ou arrete (preuve Docker)         (REMEDIATE-ELIGIBLE)
       124 = self-timeout : un appel wsl/docker a hang > SelfTimeoutSeconds (force-exit)
+
+    Update 2026-11-30 (roo-extensions #2450 point 1 -- pause pendant la sauvegarde WSL) :
+    Backup-Ubuntu-WSL (tache mensuelle, RunLevel Limited) fait `wsl --shutdown` puis
+    `wsl --export`. Il tentait de desarmer cette tache par Disable-ScheduledTask, ce qui echoue
+    sans elevation ("Acces refuse") : la garde continuait donc de tourner toutes les 2 min.
+    Pendant la fenetre, la premiere sonde (`wsl.exe -d Ubuntu`) REDEMARRE la VM que le backup
+    vient d'arreter, et apres le shutdown le montage nu a disparu : Linux repond UNMOUNTED,
+    code 1, et la garde lance Mount-Qdrant-VHDX au milieu de l'export. Le fail-closed de #380
+    ne couvre pas ce chemin (la sonde repond, elle n'est pas aveugle).
+    Le backup pose deja un fichier temoin (`state\wsl-backup-docker-down.marker`, ligne
+    `pid=`), honore par sept autres organes. La garde le lit desormais AVANT toute sonde :
+      - pid vivant, nomme powershell/pwsh, ne avant le marqueur        => pause (code 6)
+      - pid mort ou recycle, mais un `wsl.exe --export` vivant         => pause
+      - marqueur sans ligne pid                                        => pause
+      - marqueur plus vieux que BackupMarkerMaxHours (defaut 12 h)     => pas de pause (plafond)
+      - pid mort ou recycle, aucun export                               => pas de pause (perime)
+    Un marqueur ignore (perime ou plafond) est signale UNE fois par marqueur, jamais retire
+    par cette garde. Le debut de pause et la reprise sont journalises une fois chacun.
+    Au retrait du marqueur par le backup, la garde reprend : le montage nu ayant disparu avec
+    le shutdown, elle constate UNMOUNTED et relance Mount-Qdrant-VHDX -- c'est le remontage
+    attendu, une fois l'export termine.
 
     Update 2026-10-31 (fausses derives) : sur 30 j, 14 des 15 "NOT mounted" etaient des
     erreurs du CLI wsl.exe lui-meme (Wsl/Service/0x8007274c timeout, "installation ou
@@ -105,7 +128,12 @@ param(
     [int]$ProbeErrorEscalateAfter = 3,
     # Repertoire des logs/etat. Surcharge par le selftest (commandes factices) pour ne jamais
     # toucher l'etat reel de la tache planifiee.
-    [string]$LogDir            = "C:\ProgramData\maint-scripts\logs"
+    [string]$LogDir            = "C:\ProgramData\maint-scripts\logs",
+    # Fichier temoin pose par backup_ubuntu_distro.ps1 pendant la sauvegarde WSL (#2450).
+    # Surcharge par le selftest : il ne doit jamais lire le marqueur reel.
+    [string]$BackupMarkerPath  = "C:\ProgramData\maint-scripts\state\wsl-backup-docker-down.marker",
+    # Au-dela, un marqueur ne met plus la garde en pause, meme avec un pid vivant.
+    [int]$BackupMarkerMaxHours = 12
 )
 
 $logDir = $LogDir
@@ -114,6 +142,7 @@ $logFile = Join-Path $logDir "verify-qdrant-mount.log"
 $stateFile = Join-Path $logDir "qdrant-mount-state.json"
 $cooldownFile = Join-Path $logDir "remediation-cooldown.json"
 $remediationLog = Join-Path $logDir "verify-remediation.log"
+$markerSeenFile = Join-Path $logDir "backup-marker-ignored.seen"
 
 # --- Self-imposed hard deadline (hardened 2026-05-24) ---
 # The 2026-05-24 post-GPU-crash incident: a wsl.exe/docker.exe call hung; the task's
@@ -236,10 +265,12 @@ function NotifyEvent {
 # Echecs consecutifs de la sonde (wsl.exe n'a pas execute la commande Linux), portes par le
 # fichier d'etat : tout run dont la sonde repond reecrit l'etat sans ce champ -> remise a zero.
 $prevStreak = 0
+$prevStatus = ""
 if (Test-Path $stateFile) {
     try {
         $prev = Get-Content $stateFile -Raw | ConvertFrom-Json
         if ($prev.details.probe_error_streak) { $prevStreak = [int]$prev.details.probe_error_streak }
+        if ($prev.status) { $prevStatus = [string]$prev.status }
     } catch { }
 }
 
@@ -318,6 +349,46 @@ function Test-ContainerDown {
     NotifyEvent -EventId 909 -Type "WARNING" -Message "Container $Container absent ou non running (docker=$Raw). Mount Ubuntu OK ($ubuntuDev label=$labelStr) mais qdrant indisponible."
     TryRemediate -ExitCode 9 -Status "CONTAINER_DOWN"
     exit 9
+}
+
+function Get-BackupWindow {
+    # Sauvegarde WSL en cours ? (roo-extensions #2450 point 1). Lecture seule, aucun appel
+    # wsl.exe ni docker. Rend @{ active ; reason ; ageMin ; stamp }.
+    if (-not $BackupMarkerPath -or -not (Test-Path -LiteralPath $BackupMarkerPath)) { return @{ active = $false; reason = "absent"; ageMin = $null; stamp = "" } }
+    $mk = Get-Item -LiteralPath $BackupMarkerPath -ErrorAction SilentlyContinue
+    if (-not $mk) { return @{ active = $false; reason = "perime : marqueur present mais illisible"; ageMin = $null; stamp = "unreadable" } }
+    $ageMin = [Math]::Round(((Get-Date) - $mk.LastWriteTime).TotalMinutes, 1)
+    $stamp = [string]$mk.LastWriteTimeUtc.Ticks
+    if ($ageMin -gt ($BackupMarkerMaxHours * 60)) { return @{ active = $false; reason = "plafond : marqueur age de $ageMin min (> $BackupMarkerMaxHours h)"; ageMin = $ageMin; stamp = $stamp } }
+    $markerPid = $null
+    try { foreach ($l in @(Get-Content -LiteralPath $BackupMarkerPath -ErrorAction Stop)) { if ($l -match '^pid=(\d+)\s*$') { $markerPid = [int]$matches[1] } } } catch { }
+    if ($null -eq $markerPid) { return @{ active = $true; reason = "marqueur sans pid, age $ageMin min"; ageMin = $ageMin; stamp = $stamp } }
+    $p = Get-Process -Id $markerPid -ErrorAction SilentlyContinue
+    $isBackup = [bool]($p -and ($p.ProcessName -match '^(powershell|pwsh)$'))
+    if ($isBackup) { try { if ($p.StartTime -gt $mk.LastWriteTime.AddSeconds(5)) { $isBackup = $false } } catch { } }
+    if ($isBackup) { return @{ active = $true; reason = "pid $markerPid vivant ($($p.ProcessName)), age $ageMin min"; ageMin = $ageMin; stamp = $stamp } }
+    $orphan = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='wsl.exe'" -OperationTimeoutSec 20 -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match '--export' }).Count
+    if ($orphan -gt 0) { return @{ active = $true; reason = "pid $markerPid absent mais $orphan wsl.exe --export vivant(s), age $ageMin min"; ageMin = $ageMin; stamp = $stamp } }
+    return @{ active = $false; reason = "perime : pid $markerPid mort ou recycle, aucun wsl.exe --export"; ageMin = $ageMin; stamp = $stamp }
+}
+
+# --- Check 0 : pause pendant une sauvegarde WSL (AVANT toute sonde : wsl.exe -d redemarrerait la VM) ---
+$backup = Get-BackupWindow
+if ($backup.active) {
+    if ($prevStatus -ne "PAUSED_BACKUP") { Log "PAUSE : sauvegarde WSL en cours ($($backup.reason), marqueur $BackupMarkerPath) -- aucune sonde wsl.exe/docker, aucune remediation jusqu'au retrait du marqueur" "WARN" }
+    $pauseData = @{ marker = $BackupMarkerPath; reason = $backup.reason; marker_age_min = $backup.ageMin }
+    if ($prevStreak -gt 0) { $pauseData.probe_error_streak = $prevStreak }
+    WriteState -ExitCode 6 -Status "PAUSED_BACKUP" -Data $pauseData
+    exit 6
+}
+if ($prevStatus -eq "PAUSED_BACKUP") { Log "REPRISE : fin de la pause sauvegarde (marqueur $($backup.reason)) -- sondes reprises" }
+if ($backup.reason -match '^(perime|plafond)') {
+    $seen = ""
+    if (Test-Path $markerSeenFile) { try { $seen = ([string](Get-Content $markerSeenFile -Raw -ErrorAction Stop)).Trim() } catch { } }
+    if ($seen -ne $backup.stamp) {
+        Log "Marqueur de sauvegarde IGNORE : $($backup.reason) ($BackupMarkerPath) -- les sondes continuent ; cette garde ne retire pas le marqueur" "WARN"
+        try { Set-Content -Path $markerSeenFile -Value $backup.stamp -Encoding ASCII } catch { }
+    }
 }
 
 # --- Check 1: mountpoint inside Ubuntu ---
