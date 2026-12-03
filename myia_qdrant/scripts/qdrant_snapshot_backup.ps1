@@ -83,8 +83,12 @@ param(
     # at ~2M pts / 26 GB", 2026-08-20). Measured 2026-11-26: the 01:17Z run gave up at 1800 s
     # while the server kept building and finished at 10 961 s (3 h 02) for a 248 GB snapshot —
     # the collection is ~16.5M pts and the build is dominated by cold-page paging. 14 400 s (4 h)
-    # leaves ~57 min of margin over that measurement.
-    [int]$CreateTimeoutSec = 14400,
+    # left ~57 min of margin over that measurement, and it was CROSSED on 2026-12-03: the POST
+    # lived 21 881.6 s (6 h 04) for 270 435 128 320 B at 20.9M pts (data written at 06:06:46Z,
+    # checksum ~1 h 15 later), so the run died client-side at 14 400 s while the engine finished.
+    # 28 800 s (8 h) leaves ~1 h 55 of margin over that measurement; a build that outlasts even
+    # that is still recovered by the REUSE path (name-date match), as on 2026-12-03.
+    [int]$CreateTimeoutSec = 28800,
     # Retention: user ruling 2026-11-17 (GO via Maintenance) = keep 1 offsite copy, with Q29
     # doctrine: the predecessor is deleted ONLY after the new copy is verified server-side.
     # At 03:17 today's copy is still uploading (DriveFS lags hours) -> offsite deletion is
