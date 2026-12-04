@@ -78,6 +78,16 @@ param(
     # a file there with the size the API reports, the fan-out reads it IN PLACE: no download, no
     # transit copy. '-' disables (always download). Default F:\Backups\qdrant\<MachineId>\server-snapshots.
     [string]$ServerSnapshotLocalRoot = '',
+    # SERVER-VOLUME GUARD (2026-12-04). Since Q68 the snapshot directory IS a local volume (F:) and
+    # the build writes the WHOLE artifact there BEFORE the fan-out reads it in place, so the floor
+    # has to hold on the ARRIVAL state, not only on the departure one. Plancher = the larger of
+    # -ServerFloorGB and -ServerFloorPct % of the volume: 5 % of F: = 400.07 Go on 2026-12-04
+    # (total 8 001.42 Go) = Maintenance's STOP threshold on that volume.
+    [int]$ServerFloorGB = 50,
+    [int]$ServerFloorPct = 5,
+    # Growth margin applied to the last known artifact size to estimate the arrival state.
+    # Measured 2026-12-04: +2.4858 % per day (270 435 128 320 -> 277 157 662 208 B).
+    [int]$SnapshotGrowthPct = 10,
     [int]$MinPoints      = 100000,
     # Client timeout on the snapshot CREATION call. 1800 s was the old margin ("builds in ~8 min
     # at ~2M pts / 26 GB", 2026-08-20). Measured 2026-11-26: the 01:17Z run gave up at 1800 s
@@ -150,6 +160,15 @@ function Write-Log {
     $line = "[$ts] [$Level] $Message"
     Add-Content -Path $logFile -Value $line -Encoding utf8
     Write-Information $line -InformationAction Continue
+}
+
+# Free/total bytes of the volume hosting a path. Defined at script scope (2026-12-04) because the
+# SERVER-VOLUME GUARD needs it BEFORE the snapshot creation, and the transit block below used to
+# define it inline, where it did not exist yet at that point.
+function Get-DriveSpace {
+    param([string]$Path)
+    $drv = New-Object System.IO.DriveInfo([System.IO.Path]::GetPathRoot($Path))
+    return @{ Free = [int64]$drv.AvailableFreeSpace; Total = [int64]$drv.TotalSize }
 }
 
 # Destinations: list of @{ Name; Root } where Root/<date>/ holds the .snapshot files.
@@ -269,6 +288,7 @@ if ($missing.Count -eq 0) {
     # stacks a second ~220 GB artifact inside the VHDX, the 19/11 failure class). Qdrant only
     # lists FINALIZED snapshots, so anything found here is restorable as-is.
     $reuse = $null
+    $srvList = $null
     try {
         $srvList = Invoke-RestMethod -Uri "$QdrantUrl/collections/$Collection/snapshots" -Headers $headers -Method Get -TimeoutSec 60
         # creation_time is a UTC timestamp whose yyyy-MM-dd prefix equals the date embedded
@@ -284,6 +304,57 @@ if ($missing.Count -eq 0) {
             ($ct -ne '' -and $ct.StartsWith($today)) -or ($nd -ne '' -and ($nd -eq $today -or $nd -eq $todayUtc))
         } | Sort-Object -Property name -Descending | Select-Object -First 1
     } catch { Write-Log "WARN: reuse-check list failed (non-fatal, creating fresh): $($_.Exception.Message)" 'WARN' }
+
+    # ---- SERVER-VOLUME GUARD (arrival state, 2026-12-04) ----
+    # The Q68 snapshot directory is a LOCAL VOLUME (F:): the build writes the whole artifact there
+    # BEFORE the fan-out reads it in place, so the floor must still hold AFTER the arrival — not
+    # only before the departure. Measured 2026-12-04: F: = 8 001.42 Go total, 516.97 Go free
+    # (6.4610 %) with the 04/12 artifact still in place; a second build would land it at ~3.18 %,
+    # i.e. 145 851 166 413 B BELOW the 5 % floor Maintenance holds on this volume. The REUSE filter
+    # only matches a snapshot dated TODAY, so the 04/12 artifact is NOT reused by the 05/12 run —
+    # the only barrier was a convention. This guard makes it a rule: refuse the creation, rotate
+    # nothing, exit 1. A volume that cannot be MEASURED is "unknown", not a measured state: the
+    # guard then does not act (deaf-probe discipline) and says so.
+    $serverVolumeGuard = 'PASS'
+    if (-not $reuse) {
+        $guardBase = 0L
+        foreach ($gs in @($srvList.result)) { if ([int64]$gs.size -gt $guardBase) { $guardBase = [int64]$gs.size } }
+        $guardExpected = [int64]($guardBase * (100.0 + $SnapshotGrowthPct) / 100.0)
+        $guardFree = -1
+        $guardFloor = 0L
+        try {
+            $guardSpace = Get-DriveSpace $ServerSnapshotLocalRoot
+            $guardFree = [int64]$guardSpace.Free
+            $guardFloor = [int64]([math]::Floor([double]$guardSpace.Total * $ServerFloorPct / 100.0))
+            if ($guardFloor -lt ([int64]$ServerFloorGB * 1GB)) { $guardFloor = [int64]$ServerFloorGB * 1GB }
+        } catch {
+            Write-Log "WARN: SERVER-VOLUME GUARD could not measure $ServerSnapshotLocalRoot ($($_.Exception.Message)) — measurement unknown, guard not applied" 'WARN'
+        }
+        if ($guardBase -le 0) {
+            Write-Log "WARN: SERVER-VOLUME GUARD has no known artifact size (no server-side snapshot listed) — the floor alone is checked" 'WARN'
+        }
+        if ($guardFree -ge 0) {
+            $guardProjected = $guardFree - $guardExpected
+            if ($guardProjected -lt $guardFloor) {
+                if ($WhatIfPreference) {
+                    $serverVolumeGuard = 'WOULD_REFUSE'
+                    Write-Log "WhatIf: SERVER-VOLUME GUARD would REFUSE the creation: free=$([math]::Round($guardFree/1GB,1)) GiB - expected artifact $guardExpected B = projected $([math]::Round($guardProjected/1GB,1)) GiB < floor $([math]::Round($guardFloor/1GB,1)) GiB (max of $ServerFloorGB GiB and $ServerFloorPct % of the volume)" 'WARN'
+                } else {
+                    $serverVolumeGuard = 'REFUSED'
+                    Write-Log "FATAL: SERVER-VOLUME GUARD: creating a snapshot would leave the server volume with $([math]::Round($guardProjected/1GB,1)) GiB free < floor $([math]::Round($guardFloor/1GB,1)) GiB (free=$([math]::Round($guardFree/1GB,1)) GiB, expected artifact $guardExpected B, growth margin $SnapshotGrowthPct %) — creation REFUSED, nothing rotated" 'ERROR'
+                }
+            } else {
+                Write-Log "SERVER-VOLUME GUARD: ok — free=$([math]::Round($guardFree/1GB,1)) GiB, expected artifact $guardExpected B, projected $([math]::Round($guardProjected/1GB,1)) GiB >= floor $([math]::Round($guardFloor/1GB,1)) GiB"
+            }
+        }
+    }
+    # ---- END SERVER-VOLUME GUARD ----
+
+    if ($serverVolumeGuard -eq 'REFUSED') {
+        Write-Log 'FATAL: SERVER-VOLUME GUARD refused the snapshot creation — nothing created, nothing rotated (the previous offsite copy is untouched).' 'ERROR'
+        [Console]::Error.WriteLine('SERVER-VOLUME GUARD: creation refused (the arrival state would breach the floor on the server volume).')
+        exit 1
+    }
 
     $snapName = $null
     $snapSize = 0L
@@ -370,11 +441,7 @@ if ($missing.Count -eq 0) {
             # le soir du 26/11 C: etait remontee a 324 GiB, assez pour rechoisir C: et refaire tomber
             # le volume a 2,5 % au milieu de la campagne de recuperation disque.
             # Plancher = le plus grand de -TempFloorGB et de -TempFloorPct % du volume.
-            function Get-DriveSpace {
-                param([string]$Path)
-                $drv = New-Object System.IO.DriveInfo([System.IO.Path]::GetPathRoot($Path))
-                return @{ Free = [int64]$drv.AvailableFreeSpace; Total = [int64]$drv.TotalSize }
-            }
+            # Get-DriveSpace est defini au niveau script (2026-12-04, pour la SERVER-VOLUME GUARD).
             $noTransitVolume = $false
             if ([string]::IsNullOrWhiteSpace($TempDir)) {
                 $picked = $null
