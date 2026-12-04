@@ -4,13 +4,20 @@
     fake inputs. No Qdrant request, no snapshot, no network.
 
 .DESCRIPTION
-    Covers three blocks added/fixed on 2026-11-26:
-      T1  orphan cleanup: v1.20.2 returns creation_time NULL -> the UTC build time is taken from the
-          snapshot NAME; today's leftover must be KEPT (the REUSE path needs it), only >48h goes.
-      T2  transit volume: candidates must keep snapshot + margin + max(floor GB, floor %) free, and
-          the script REFUSES when no candidate qualifies (no silent fallback to %TEMP%).
-      T3  NO-TRANSIT: the server-side file is read in place only when it exists with the exact size
-          the API reports; anything else falls back to the download.
+    Covers the decision blocks of qdrant_snapshot_backup.ps1 — REAL code extracted from the script,
+    fake inputs:
+      T1  orphan cleanup (2026-11-26): v1.20.2 returns creation_time NULL -> the UTC build time is
+          taken from the snapshot NAME; today's leftover must be KEPT (the REUSE path needs it), only
+          >48h goes.
+      T2  transit volume (2026-11-26): candidates must keep snapshot + margin + max(floor GB, floor
+          %) free, and the script REFUSES when no candidate qualifies (no silent fallback to %TEMP%).
+      T3  NO-TRANSIT (2026-11-26): the server-side file is read in place only when it exists with
+          the exact size the API reports; anything else falls back to the download.
+      T4  POST answered with an error (2026-11-26): the snapshot the server stored during the call
+          is the one used.
+      T5  SERVER-VOLUME GUARD (2026-12-04): the F: snapshot volume is checked on its ARRIVAL state
+          (free - expected artifact vs the floor), the creation is REFUSED when the floor would be
+          breached, WhatIf only announces it, and an unmeasurable volume = unknown = no gesture.
     Extraction = text between two unique WHOLE lines of the script, so a refactor that moves or
     re-indents a block fails loudly here instead of silently testing stale code.
 
@@ -229,6 +236,58 @@ $script:getResult = @{ result = @([pscustomobject]@{ name = $old; size = 5 }, [p
 $createResp = $null; $script:log = @()
 try { throw 'boom 500' } catch { . $t4sb }
 Assert (($null -ne $createResp) -and ($createResp.result.name -eq $late)) "d) latest of the call wins (got '$($createResp.result.name)')"
+
+Write-Host 'T5  SERVER-VOLUME GUARD (arrival state on the F: snapshot volume)'
+# The block is extracted from the script: the guard must REFUSE a creation whose arrival state
+# would breach the floor (max of -ServerFloorGB and -ServerFloorPct % of the volume), and must
+# NOT act when the volume cannot be measured (deaf probe = unknown, not a measured state).
+$t5 = Get-Block '    # ---- SERVER-VOLUME GUARD (arrival state, 2026-12-04) ----' '    if ($serverVolumeGuard -eq ''REFUSED'') {'
+Assert ($t5 -match 'SERVER-VOLUME GUARD') 'T5 block extracted'
+$script:log = @(); $script:drives = @{}
+# 2026-12-04 measured: F: total 8 001.42 Go, 516.97 Go free (6.4610 %) with the 04/12 artifact
+# still in place; the 04/12 artifact itself is 277 157 662 208 B.
+$script:drives['F:\'] = @{ Free = [int64](516.97 * $GB); Total = [int64](8001.42 * $GB) }
+$ServerSnapshotLocalRoot = 'F:\Backups\qdrant\myia-ai-01\server-snapshots'
+$ServerFloorGB = 50; $ServerFloorPct = 5; $SnapshotGrowthPct = 10
+$srvList = @{ result = @([pscustomobject]@{ name = 'c-1-2026-12-04-01-17-06-0.snapshot'; size = [int64]277157662208 }) }
+$reuse = $null; $WhatIfPreference = $false; $serverVolumeGuard = 'unset'
+. ([scriptblock]::Create($t5))
+Assert ($serverVolumeGuard -eq 'REFUSED') "a) arrival would breach the floor -> refused (got '$serverVolumeGuard')"
+Assert (@($script:log | Where-Object { $_ -match '^\[ERROR\] FATAL: SERVER-VOLUME GUARD' }).Count -eq 1) 'a) refusal logged as FATAL'
+Assert (@($script:log | Where-Object { $_ -match 'SERVER-VOLUME GUARD: ok' }).Count -eq 0) 'a) not reported as ok'
+
+# b) same volume, artifact gone (the fan-out deleted it after the upload): the guard passes.
+$script:log = @(); $script:drives = @{}
+$script:drives['F:\'] = @{ Free = [int64](794.13 * $GB); Total = [int64](8001.42 * $GB) }
+$reuse = $null; $WhatIfPreference = $false; $serverVolumeGuard = 'unset'
+. ([scriptblock]::Create($t5))
+Assert ($serverVolumeGuard -eq 'PASS') "b) room for the artifact -> pass (got '$serverVolumeGuard')"
+Assert (@($script:log | Where-Object { $_ -match 'SERVER-VOLUME GUARD: ok' }).Count -eq 1) 'b) pass logged'
+
+# c) WhatIf: the refusal is announced, nothing is refused (a dry-run must not fail).
+$script:log = @(); $script:drives = @{}
+$script:drives['F:\'] = @{ Free = [int64](516.97 * $GB); Total = [int64](8001.42 * $GB) }
+$reuse = $null; $WhatIfPreference = $true; $serverVolumeGuard = 'unset'
+. ([scriptblock]::Create($t5))
+Assert ($serverVolumeGuard -eq 'WOULD_REFUSE') "c) WhatIf -> would refuse (got '$serverVolumeGuard')"
+Assert (@($script:log | Where-Object { $_ -match '^\[ERROR\]' }).Count -eq 0) 'c) no FATAL in WhatIf'
+
+# d) the volume cannot be measured -> unknown, the guard does not act.
+$script:log = @(); $script:drives = @{}
+$ServerSnapshotLocalRoot = 'Z:\absent-volume'
+$reuse = $null; $WhatIfPreference = $false; $serverVolumeGuard = 'unset'
+. ([scriptblock]::Create($t5))
+Assert ($serverVolumeGuard -eq 'PASS') "d) unmeasurable volume -> no gesture (got '$serverVolumeGuard')"
+Assert (@($script:log | Where-Object { $_ -match 'measurement unknown, guard not applied' }).Count -eq 1) 'd) unknown measurement logged'
+$ServerSnapshotLocalRoot = 'F:\Backups\qdrant\myia-ai-01\server-snapshots'
+
+# e) a REUSEd snapshot creates nothing -> the guard does not even measure.
+$script:log = @(); $script:drives = @{}
+$reuse = [pscustomobject]@{ name = 'c-1-2026-12-04-01-17-06-0.snapshot'; size = [int64]277157662208 }
+$WhatIfPreference = $false; $serverVolumeGuard = 'unset'
+. ([scriptblock]::Create($t5))
+Assert ($serverVolumeGuard -eq 'PASS') "e) reuse -> no guard run (got '$serverVolumeGuard')"
+Assert (@($script:log | Where-Object { $_ -match 'SERVER-VOLUME GUARD' }).Count -eq 0) 'e) nothing logged under reuse'
 
 Write-Host ("{0} checks, {1} failure(s) under PowerShell {2}" -f $script:checks, $script:failures, $PSVersionTable.PSVersion)
 if ($script:failures -gt 0) { exit 1 }
