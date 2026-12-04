@@ -32,15 +32,25 @@ if (-not $Day) { $Day = Get-Date -Format 'yyyy-MM-dd' }
 if ($Day -notmatch '^\d{4}-\d{2}-\d{2}$') { Write-Output "ERROR: -Day doit etre yyyy-MM-dd (recu: $Day)"; exit 1 }
 
 # --- auth user (refresh token) ------------------------------------------------------
+# Le jeton d'acces Google vit expires_in = 3599 s (mesure 04/12) alors que l'envoi d'un cliche
+# de 277 Go dure ~9 h. Les PUT par tranches s'authentifient par l'URI de session resumable
+# (pas d'en-tete Authorization) : l'envoi passe. MAIS la verification finale relisait Drive
+# avec le jeton du DEBUT -> 401 (Unauthorized) a ~100 %, rc=3 -- mesure sur les 9 nuits du
+# 18/11 au 04/12, ou le run n'etait sauve que par la 2e tentative (ALREADY_THERE).
+# D'ou une FONCTION : rappeler Update-Auth avant chaque lecture server-side faite APRES l'envoi.
 if (-not (Test-Path $TokenFile)) { Write-Output "ERROR: token OAuth absent ($TokenFile)"; exit 3 }
 $tk = Get-Content $TokenFile -Raw | ConvertFrom-Json
-try {
-    $acc = Invoke-RestMethod -Method Post -Uri 'https://oauth2.googleapis.com/token' `
-        -ContentType 'application/x-www-form-urlencoded' `
-        -Body ('client_id=' + [uri]::EscapeDataString($tk.client_id) + '&client_secret=' + [uri]::EscapeDataString($tk.client_secret) + '&refresh_token=' + [uri]::EscapeDataString($tk.refresh_token) + '&grant_type=refresh_token') -TimeoutSec 60
-} catch { Write-Output "ERROR: rafraichissement token echoue : $($_.Exception.Message)"; exit 3 }
-$script:H = @{ Authorization = "Bearer $($acc.access_token)" }
-Write-Output "AUTH_OK: access token longueur $($acc.access_token.Length)"
+function Update-Auth {
+    try {
+        $a = Invoke-RestMethod -Method Post -Uri 'https://oauth2.googleapis.com/token' `
+            -ContentType 'application/x-www-form-urlencoded' `
+            -Body ('client_id=' + [uri]::EscapeDataString($tk.client_id) + '&client_secret=' + [uri]::EscapeDataString($tk.client_secret) + '&refresh_token=' + [uri]::EscapeDataString($tk.refresh_token) + '&grant_type=refresh_token') -TimeoutSec 60
+    } catch { Write-Output "ERROR: rafraichissement token echoue : $($_.Exception.Message)"; exit 3 }
+    $script:H = @{ Authorization = "Bearer $($a.access_token)" }
+    return $a.access_token.Length
+}
+$tokLen = Update-Auth
+Write-Output "AUTH_OK: access token longueur $tokLen"
 
 function Find-ChildByName([string]$Name, [string]$ParentId, [bool]$Folder) {
     $mi = if ($Folder) { " and mimeType='application/vnd.google-apps.folder'" } else { '' }
@@ -70,7 +80,7 @@ Write-Output "DAY_FOLDER: $Machine/$Collection/$Day -> $dayFolderId"
 # --- idempotence : jamais deux envois du meme nom ------------------------------------
 $leaf = Split-Path $Upload -Leaf
 $localSize = (Get-Item $Upload).Length
-$existing = Find-ChildByName $leaf $dayFolderId $false
+$existing = @(Find-ChildByName $leaf $dayFolderId $false)
 if ($existing -and $existing.Count) {
     $srv = [long]$existing[0].size
     if ($srv -eq $localSize) { Write-Output "ALREADY_THERE: $leaf (server $srv o == local) — AUCUN envoi duplique"; exit 0 }
@@ -145,7 +155,14 @@ try {
 } finally { $fs.Close(); $hc.Dispose() }
 
 # --- verification finale server-side ---------------------------------------------------
-$fin = Find-ChildByName $leaf $dayFolderId $false
+# Jeton rafraichi : celui du debut a expire depuis ~8 h sur un cliche de 277 Go (401 mesure
+# 9 nuits de suite avant le correctif). Sans ce rafraichissement l'envoi est COMPLETE cote
+# Drive mais le script repond rc=3 -- un echec de VERIFICATION, pas de transfert.
+Write-Output "AUTH_REFRESHED: access token longueur $(Update-Auth) (before final verification)"
+# @() au poste d'appel : le resultat d'une fonction est DEROULE en un objet unique, et PS 5.1
+# n'a pas de Count intrinseque sur un PSCustomObject unique -> "fichier absent" a tort (mesure
+# 04/12 : exit 5 sous 5.1, rc 0 sous 7). L'uploader tourne sous pwsh 7, le garde-fous vaut pour les deux.
+$fin = @(Find-ChildByName $leaf $dayFolderId $false)
 if (-not $fin -or -not $fin.Count) { Write-Output "ERROR: fichier absent apres upload (indexation Drive possible — reverifier avant de relancer, l'envoi est idempotent par taille)"; exit 5 }
 $srvSize = [long]$fin[0].size
 if ($srvSize -ne $localSize) { Write-Output "ERROR: taille finale divergente server=$srvSize local=$localSize"; exit 2 }

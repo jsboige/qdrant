@@ -18,6 +18,10 @@
       T5  SERVER-VOLUME GUARD (2026-12-04): the F: snapshot volume is checked on its ARRIVAL state
           (free - expected artifact vs the floor), the creation is REFUSED when the floor would be
           breached, WhatIf only announces it, and an unmeasurable volume = unknown = no gesture.
+      T6  UPLOAD TOKEN REFRESH (2026-12-04): the Drive access token lives 3599 s and a 277 Go upload
+          takes ~9 h — the chunks ride the resumable session URI but the FINAL server-side listing
+          used the start token -> 401 (rc=3) on 9 consecutive nights. The token is refreshed before
+          that listing; the negative control reproduces the refusal.
     Extraction = text between two unique WHOLE lines of the script, so a refactor that moves or
     re-indents a block fails loudly here instead of silently testing stale code.
 
@@ -288,6 +292,60 @@ $WhatIfPreference = $false; $serverVolumeGuard = 'unset'
 . ([scriptblock]::Create($t5))
 Assert ($serverVolumeGuard -eq 'PASS') "e) reuse -> no guard run (got '$serverVolumeGuard')"
 Assert (@($script:log | Where-Object { $_ -match 'SERVER-VOLUME GUARD' }).Count -eq 0) 'e) nothing logged under reuse'
+
+Write-Host 'T6  UPLOAD TOKEN REFRESH (gdrive_user_upload.ps1 : verification finale apres un envoi de ~9 h)'
+# Le jeton d'acces Drive vit expires_in = 3599 s (mesure 04/12) alors que l'envoi d'un cliche de
+# 277 Go dure ~9 h. Les PUT par tranches s'authentifient par l'URI de session resumable (pas
+# d'en-tete Authorization) => l'envoi aboutit, mais la lecture server-side FINALE, faite avec le
+# jeton du DEBUT, repondait 401 (rc=3) les 9 nuits du 18/11 au 04/12 : le run ne survivait que
+# par la 2e tentative (ALREADY_THERE). Les blocs ci-dessous sont le code REEL de l'uploader ; les
+# stubs reproduisent le 401 quand l'en-tete porte le jeton de depart (controle negatif).
+$uploaderPath = Join-Path (Split-Path $ScriptPath -Parent) 'utilities\gdrive_user_upload.ps1'
+$uplines = @((Get-Content -LiteralPath $uploaderPath -Raw) -split "`r?`n")
+function Find-Upline {
+    param([string]$Needle)
+    $hits = @($uplines | Where-Object { $_.TrimEnd() -ceq $Needle })
+    if ($hits.Count -ne 1) { throw "uploader marker '$Needle' found $($hits.Count) time(s) in $uploaderPath (expected exactly 1)" }
+    for ($i = 0; $i -lt $uplines.Count; $i++) { if ($uplines[$i].TrimEnd() -ceq $Needle) { return $i } }
+}
+$t6fn  = $uplines[(Find-Upline 'function Update-Auth {')..((Find-Upline '$tokLen = Update-Auth') - 1)] -join "`n"
+$t6fin = $uplines[(Find-Upline 'Write-Output "AUTH_REFRESHED: access token longueur $(Update-Auth) (before final verification)"')..(Find-Upline 'Write-Output "UPLOAD_DONE: $leaf server=$srvSize o en $([Math]::Round($sw.Elapsed.TotalMinutes,1)) min"')] -join "`n"
+Assert ($t6fn -match 'oauth2\.googleapis\.com/token') 'a) Update-Auth asks Google for a token'
+Assert ($t6fn -match 'grant_type=refresh_token') 'a) Update-Auth uses the refresh grant'
+Assert ($t6fn -match '\$script:H = @\{ Authorization = "Bearer') 'a) Update-Auth sets the Authorization header'
+Assert (@($uplines | Where-Object { $_ -match 'oauth2\.googleapis\.com/token' }).Count -eq 1) 'a) ONE token request left in the uploader (the inline one is gone)'
+Assert ($t6fin -match 'Update-Auth') 'b) the final verification refreshes the token'
+
+# --- comportement : le jeton de depart est refuse (le 401 mesure), le bloc REEL passe -----
+$script:authCalls = 0
+function Invoke-RestMethod {
+    param($Method, $Uri, $ContentType, $Body, $TimeoutSec)
+    $script:authCalls++
+    return [pscustomobject]@{ access_token = "tok-$($script:authCalls)"; expires_in = 3599 }
+}
+$tk = [pscustomobject]@{ client_id = 'id'; client_secret = 'secret'; refresh_token = 'refresh' }
+$script:H = @{ Authorization = 'Bearer tok-0' }
+function Find-ChildByName([string]$Name, [string]$ParentId, [bool]$Folder) {
+    if ($script:H.Authorization -eq 'Bearer tok-1') { throw '401 (Unauthorized)' }
+    return @([pscustomobject]@{ size = 277157662208 })
+}
+. ([scriptblock]::Create($t6fn))
+$null = Update-Auth
+Assert ($script:H.Authorization -eq 'Bearer tok-1') 'c) the start token lands in the Authorization header'
+$refused = $false
+try { $null = Find-ChildByName 'x.snapshot' 'day' $false } catch { $refused = $true }
+Assert $refused 'd) control: the start token is REFUSED by the listing (the 9-night failure)'
+$leaf = 'x.snapshot'; $dayFolderId = 'day'; $localSize = 277157662208; $sw = [Diagnostics.Stopwatch]::StartNew()
+$t6out = @(. ([scriptblock]::Create($t6fin)))
+Assert ($script:authCalls -eq 2) "e) the final block refreshed the token exactly once (calls=$($script:authCalls))"
+Assert (@($t6out | Where-Object { "$_" -match '^AUTH_REFRESHED: access token longueur 5 \(before final verification\)$' }).Count -eq 1) 'e) the refresh is announced with the token LENGTH only'
+Assert ($srvSize -eq $localSize) "f) final size verified server-side (got $srvSize)"
+# g) les deux postes d'appel gardent leur @() : sans lui, PS 5.1 deroule le resultat en un objet
+#    unique sans Count -> "fichier absent apres upload" (exit 5) et idempotence sautee.
+foreach ($m in @('$existing = @(Find-ChildByName $leaf $dayFolderId $false)', '$fin = @(Find-ChildByName $leaf $dayFolderId $false)')) {
+    $n = @($uplines | Where-Object { $_.TrimEnd() -ceq $m }).Count
+    Assert ($n -eq 1) "g) array kept at the call site: $m (found $n)"
+}
 
 Write-Host ("{0} checks, {1} failure(s) under PowerShell {2}" -f $script:checks, $script:failures, $PSVersionTable.PSVersion)
 if ($script:failures -gt 0) { exit 1 }
