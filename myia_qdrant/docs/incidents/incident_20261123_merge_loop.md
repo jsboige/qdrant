@@ -1033,3 +1033,22 @@ Les minutes à plus fort taux : 00:08 (**3 583/s**, ×14,8 le p50, requête vect
 **Alias `/srv/qdrant-e` — asymétrie inverse de celle du 03/11.** Post-reboot : alias **mort dans le ns PID-1** (sentinel 285 via `/mnt/qdrant-e`, `stat` échoue via l'alias) mais **vivant dans le ns du proxy** (`proxy-alias-ok:pid=2191 sentinel=285`) — c'est le proxy qui résout le bind compose, donc le conteneur servi n'a jamais été en danger (points continus 20 861 624 → 20 994 523). Réparation à la main dans PID-1 (bind + make-shared, **geste et condition dans le même appel**) : sentinel 285 via l'alias ensuite. Le 03/11, c'était l'inverse (PID-1 vivant, proxy mort) — **le sweep doit sonder les DEUX namespaces, la santé de l'un ne dit rien de l'autre**. Le script déployé porte le bloc alias (15 occurrences) et `ns-scan-done` est présent dans le log du run post-reboot (16:46:34) : pas d'empoisonnement CRLF.
 
 **F: a perdu 9,3 Gio en ~2 h (17:25 → 19:15), l'envoi n'explique rien.** L'upload du 03/12 ne fait que **lire** F: (NO-TRANSIT) ; `F:\Backups` n'a **aucun** fichier modifié depuis 3 h (cliché stable 251,9 Gio). Écrivain non identifié, hors Backups — signalé à Maintenance (relève 30 min). L'envoi lui-même : **63,9/251,9 Gio (25 %) à ~12,8 Mio/s** ⇒ atterrissage estimé ~01:00-03:00 locales ; `SAVERIFY: ABSENT` (rc 2) attendu jusque-là, et la passe de rétention du soir s'est **correctement refusée** (`EVENING-PASS SKIPPED: today's snapshot absent from: offsite — nothing deleted (fail-safe)`).
+
+### 10.38 04/12 00:21Z — RECTIFICATION du 10.37 : le reboot n'a pas restauré la dose-réponse, il a réduit la fenêtre « chaude » de ~10 min à moins d'une seconde
+
+**Ce que le 10.37 affirmait, et pourquoi c'était trop fort.** Au sweep de 19:19 locales, sur **6 requêtes vecteur classées**, la répartition était 0/3 > 5 s à moins de 10 min et 3/3 au-delà ⇒ « la dose-réponse est revenue ». C'était un échantillon de trois requêtes chaudes, toutes issues de **salves dans la même seconde** (les trois `roosync_search` consécutifs du KPI, 0,63 / 0,59 / 0,58 s). Le log complet depuis le reboot en compte **22** ; sur 22, la lecture change de nature.
+
+**Ce que mesure le log complet (22 requêtes vecteur, 03/12 16:16Z → 04/12 00:13Z).** En classant par écart avec la fin de la précédente :
+
+| écart | n | > 5 s | détail |
+|---|---|---|---|
+| même seconde (salve) | 7 | **0** | 0,16 à 0,63 s — toutes rapides |
+| 18 s à 7 min | 6 | **6 (100 %)** | 5,23 · 5,90 · 6,84 · 7,98 · 15,31 · 15,49 s |
+| 11 à 66 min | 7 | 5 (71 %) | 9,71 · 12,31 · 12,95 · 16,30 s (lentes) ; 2,35 · 3,65 s (rapides) |
+| 209 min | 1 | 1 | **64,89 s, HTTP 500** |
+
+**La conclusion correcte :** il n'y a plus de fenêtre « chaude » au sens du 29-30/11 (6,8-8,4 % > 5 s à moins de 10 min). La protection s'est effondrée à **la salve dans la même seconde** : une requête qui suit une autre de 18 s est déjà froide. Le 10.35 (78,6 % > 5 s à < 10 min, n = 14 sur l'instance du 02/12) et le 10.37 (0/3) décrivent donc **deux échantillons du même phénomène**, pas deux régimes — et le reboot n'a rien restauré. **Association avec l'instance du conteneur : non établie** (contrairement à ce que le 10.37 suggérait) ; l'hypothèse d'une fenêtre de chaleur dépendant du volume de pages touchées reste ouverte.
+
+**Le critère de clôture, lui, est inchangé et non tenu — mais la fenêtre de lecture propre est la plus longue jamais mesurée.** Lectures : n = 4 093, **22 défauts** (1 × 5xx, 22 > 5 s), max 64,89 s. **Fenêtre de lecture propre : 209,3 min (20:21:59 → 23:51:18Z)** — et elle est terminée par la **première requête vecteur froide** (23:51:18Z, 500 après 64,89 s), exactement le motif du 30/11. Sur TOUT le trafic : fenêtre propre max **42,7 min** (18:21:26 → 19:04:10, 911 requêtes saines, 3 requêtes vecteur dont max 0,63 s), fermée par une écriture > 5 s. Écritures : `PUT` 2 601, **6,8 % > 5 s** (max 48,12 s), ratio de service 1,11. **60 min non atteints ⇒ escalade ouverte, aucun [REPAIRED].**
+
+**Leçon d'instrument.** Un classement « < 10 min / > 10 min » traite comme un seul bloc une salve dans la même seconde et une requête isolée 7 min plus tard : les deux n'ont pas le même état de cache. Sur ce régime, la granularité utile est **la salve** (« en vol » / même seconde) et non la minute. Le 10.37 est conservé pour la trace ; c'est celui-ci qui fait foi.
