@@ -113,8 +113,18 @@ function Send-Chunk([byte[]]$Bytes, [int]$Count, [string]$RangeHdr) {
     $req.Content = [System.Net.Http.ByteArrayContent]::new($Bytes, 0, $Count)
     $req.Content.Headers.TryAddWithoutValidation('Content-Range', $RangeHdr) | Out-Null
     $null = $req.Content.Headers.TryAddWithoutValidation('Content-Type', 'application/octet-stream')
-    $respMsg = $script:hc.SendAsync($req).GetAwaiter().GetResult()
-    return $respMsg
+    # Une exception de TRANSPORT (connexion coupee, timeout) n'est PAS un statut HTTP : sans ce
+    # try/catch elle remonte et tue l'essai ENTIER au lieu d'emprunter la reprise 308+Range
+    # ci-dessous (mesure 07/12 : « Error while copying content to a stream » a 95 % => 281,3 Go
+    # deja recus perdus, ~8,5 h refaites par l'essai 2/2 reparti de zero).
+    # Retour a forme UNIQUE : @{ Status = <int, 0 si transport>; Resp = <HttpResponseMessage|null>; Error = <string|null> }
+    # (pas de Write-Output ici : le texte polluerait la valeur capturee par l'appelant).
+    try {
+        $resp = $script:hc.SendAsync($req).GetAwaiter().GetResult()
+        return @{ Status = [int]$resp.StatusCode; Resp = $resp; Error = $null }
+    } catch {
+        return @{ Status = 0; Resp = $null; Error = $_.Exception.Message }
+    }
 }
 try {
     while ($offset -lt $localSize) {
@@ -124,11 +134,12 @@ try {
         $read = $fs.Read($buf, 0, [int]$toRead)
         if ($read -le 0) { Write-Output "ERROR: lecture a 0 octet a offset $offset"; exit 5 }
         $last = $offset + $read - 1
-        $respMsg = Send-Chunk $buf $read "bytes $offset-$last/$localSize"
-        $status = [int]$respMsg.StatusCode
+        $r = Send-Chunk $buf $read "bytes $offset-$last/$localSize"
+        $status = $r.Status
+        $respMsg = $r.Resp
         if ($status -eq 308 -or ($status -ge 200 -and $status -lt 300)) {
             $failStreak = 0
-            $respMsg.Dispose()
+            if ($respMsg) { $respMsg.Dispose() }
             $offset += $read; $chunkIdx++
             if ($chunkIdx % 32 -eq 0) {
                 $pct = [Math]::Round(100 * $offset / $localSize, 1)
@@ -137,16 +148,19 @@ try {
             }
             continue
         }
-        # echec HTTP : streak borne, reprise par interrogation de session
+        # echec (statut HTTP en echec OU exception de transport) : streak borne, reprise par interrogation de session
         $failStreak++
-        $errBody = ''
-        try { $errBody = $respMsg.Content.ReadAsStringAsync().GetAwaiter().GetResult() } catch {}
-        Write-Output "chunk echoue (statut $status) a offset ${offset}: $($errBody.Substring(0, [Math]::Min(200, $errBody.Length)))"
+        $errText = ''
+        if ($r.Error) { $errText = "transport: $($r.Error)" }
+        else {
+            try { $b = $respMsg.Content.ReadAsStringAsync().GetAwaiter().GetResult(); $errText = $b.Substring(0, [Math]::Min(200, $b.Length)) } catch {}
+        }
+        Write-Output "chunk echoue (statut $status) a offset ${offset}: $errText"
         if ($failStreak -ge 5) { Write-Output "ERROR: 5 echecs consecutifs a offset $offset (dernier statut $status)"; exit 5 }
         Start-Sleep -Seconds (10 * $failStreak)
         $probe = Send-Chunk @() 0 "bytes */$localSize"
-        if ([int]$probe.StatusCode -eq 308) {
-            $rng = @($probe.Headers.Range) | Select-Object -First 1
+        if ($probe.Status -eq 308) {
+            $rng = @($probe.Resp.Headers.Range) | Select-Object -First 1
             $rngTxt = "$rng"
             if ($rngTxt -match 'bytes=0-(\d+)') { $rcv = [long]$Matches[1] + 1; if ($rcv -ne $offset) { $offset = $rcv; $fs.Position = $rcv; continue } }
         }
