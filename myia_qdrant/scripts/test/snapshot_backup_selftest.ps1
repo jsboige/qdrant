@@ -347,6 +347,49 @@ foreach ($m in @('$existing = @(Find-ChildByName $leaf $dayFolderId $false)', '$
     Assert ($n -eq 1) "g) array kept at the call site: $m (found $n)"
 }
 
+Write-Host 'T7  UPLOAD TRANSPORT ERROR (gdrive_user_upload.ps1 : une exception de transport entre dans la reprise)'
+# Mesure 07/12 : « Error while copying content to a stream » a 95 % de l'envoi a tue l'essai ENTIER
+# (exception non attrapee sur SendAsync) => 281,3 Go deja recus perdus, essai 2/2 reparti de zero.
+# Le bloc ci-dessous est le code REEL : il doit rendre une forme UNIQUE @{Status;Resp;Error} avec
+# Status = 0 sur exception, pour que l'appelant emprunte sa sonde 308 + reprise a l'octet recu.
+$t7a = Find-Upline 'function Send-Chunk([byte[]]$Bytes, [int]$Count, [string]$RangeHdr) {'
+$t7b = Find-Upline '        return @{ Status = 0; Resp = $null; Error = $_.Exception.Message }'
+$t7fn = $uplines[$t7a..($t7b + 2)] -join "`n"
+. ([scriptblock]::Create($t7fn))
+Assert ($t7fn -match '\} catch \{') 'a) Send-Chunk catches (the uncaught exception is the defect)'
+Assert (@($uplines | Where-Object { $_ -match 'return @\{ Status =' }).Count -eq 2) 'a) both branches return the SAME shape'
+Assert (@($uplines | Where-Object { $_ -match '\$respMsg\.StatusCode|\$probe\.StatusCode' }).Count -eq 0) 'a) no call site still reads a bare HttpResponseMessage'
+Assert (@($uplines | Where-Object { $_ -match '^\s*\$status = \$r\.Status\s*$' }).Count -eq 1) 'a) chunk loop reads the status of the unique shape'
+Assert (@($uplines | Where-Object { $_ -match '^\s*if \(\$probe\.Status -eq 308\) \{\s*$' }).Count -eq 1) 'a) resume probe checks Status (not StatusCode)'
+
+# --- comportement : exception de transport -> Status 0, aucun throw ------------------
+# PS 5.1 ne charge pas System.Net.Http par defaut (l'uploader, lui, exige PS 7) : le test
+# charge l'assembly pour exercer le MEME code sous les deux moteurs.
+if (-not ('System.Net.Http.HttpRequestMessage' -as [type])) { Add-Type -AssemblyName System.Net.Http }
+$script:sessionUri = 'https://example.invalid/session'
+$script:hc = [pscustomobject]@{}
+$script:hc | Add-Member -MemberType ScriptMethod -Name SendAsync -Value {
+    param($req)
+    throw [System.Net.Http.HttpRequestException]::new('Error while copying content to a stream.')
+}
+$threw = $false; $r = $null
+try { $r = Send-Chunk ([byte[]](1, 2, 3)) 3 'bytes 0-2/3' } catch { $threw = $true }
+Assert (-not $threw) 'b) a transport exception does NOT escape (control: it killed the 07/12 run)'
+Assert ($null -ne $r -and $r.Status -eq 0) "b) transport failure reported as Status 0 (got '$($r.Status)')"
+Assert ($null -ne $r -and "$($r.Error)" -match 'copying content to a stream') 'b) the reason is carried, not swallowed'
+Assert ($null -ne $r -and $null -eq $r.Resp) 'b) no response object on transport failure'
+
+# --- comportement : 308 intact -> Status 308 + response ------------------------------
+$script:hc = [pscustomobject]@{}
+$script:hc | Add-Member -MemberType ScriptMethod -Name SendAsync -Value {
+    param($req)
+    return [System.Threading.Tasks.Task]::FromResult([pscustomobject]@{ StatusCode = 308 })
+}
+$r = Send-Chunk ([byte[]](1, 2, 3)) 3 'bytes 0-2/3'
+Assert ($r.Status -eq 308) "c) a 308 still reports its status (got $($r.Status))"
+Assert ($null -ne $r.Resp) 'c) the response object is handed to the caller (Range is read from it)'
+Assert ($null -eq $r.Error) 'c) no error on the nominal path'
+
 Write-Host ("{0} checks, {1} failure(s) under PowerShell {2}" -f $script:checks, $script:failures, $PSVersionTable.PSVersion)
 if ($script:failures -gt 0) { exit 1 }
 exit 0
