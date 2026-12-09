@@ -83,6 +83,10 @@ param(
     # has to hold on the ARRIVAL state, not only on the departure one. Plancher = the larger of
     # -ServerFloorGB and -ServerFloorPct % of the volume: 5 % of F: = 400.07 Go on 2026-12-04
     # (total 8 001.42 Go) = Maintenance's STOP threshold on that volume.
+    # 2026-12-09: the artifact size the guard subtracts used to come ONLY from a server-side
+    # snapshot listed at that instant — but NO-TRANSIT deletes the artifact at the end of every
+    # run, so that list is empty every night and the guard was comparing FREE to the floor alone.
+    # It now falls back to the `serverSize=` line of the most recent nightly journal.
     [int]$ServerFloorGB = 50,
     [int]$ServerFloorPct = 5,
     # Growth margin applied to the last known artifact size to estimate the arrival state.
@@ -331,7 +335,43 @@ if ($missing.Count -eq 0) {
             Write-Log "WARN: SERVER-VOLUME GUARD could not measure $ServerSnapshotLocalRoot ($($_.Exception.Message)) — measurement unknown, guard not applied" 'WARN'
         }
         if ($guardBase -le 0) {
-            Write-Log "WARN: SERVER-VOLUME GUARD has no known artifact size (no server-side snapshot listed) — the floor alone is checked" 'WARN'
+            # 2026-12-09 (7th nightly journal carrying the blind spot): since Q68 + NO-TRANSIT the
+            # fan-out DELETES the artifact at the end of every run, so at guard time the server
+            # lists NO snapshot at all -> guardBase stayed 0 -> guardExpected 0 -> the projection
+            # was just "free", and the ~300 GB the build is about to write were never subtracted.
+            # Measured: on 2026-12-09, F: had 737.5 GiB free and the floor is 372.6 GiB, so the
+            # guard PASSED while the arrival state would be 737.5 - 285 = 452 GiB... only luck. On
+            # a fuller volume it would have passed a creation landing BELOW the floor.
+            # Fix: when the server lists nothing, take the reference size from the most recent
+            # nightly JOURNAL (serverSize=<bytes>, written by this very script every night).
+            # Local, no network, monotonic with the data. Nothing found = the previous behaviour.
+            $guardRefSize = 0L
+            $guardRefLog = $null
+            try {
+                $guardLogDir = (Get-Variable -Name LogDir -ValueOnly -ErrorAction SilentlyContinue)
+                if ([string]::IsNullOrWhiteSpace($guardLogDir)) { $guardLogDir = Join-Path $PSScriptRoot '..\backups\snapshot-logs' }
+                $guardCand = @(Get-ChildItem -Path $guardLogDir -Filter 'snapshot-backup-*.log' -ErrorAction Stop |
+                               Sort-Object -Property Name -Descending | Select-Object -First 10)
+                foreach ($f in $guardCand) {
+                    $txt = Get-Content -LiteralPath $f.FullName -Raw
+                    if (-not $txt) { continue }
+                    $mm = [regex]::Matches($txt, 'serverSize=(\d+)')
+                    if ($mm.Count -gt 0) {
+                        $candidateSize = [int64]$mm[$mm.Count - 1].Groups[1].Value
+                        if ($candidateSize -gt 0) { $guardRefSize = $candidateSize; $guardRefLog = $f.Name; break }
+                    }
+                }
+            } catch {
+                Write-Log "WARN: SERVER-VOLUME GUARD journal reference unreadable ($($_.Exception.Message)) — floor alone is checked" 'WARN'
+            }
+            if ($guardRefSize -gt 0) {
+                $guardBase = $guardRefSize
+                $guardExpected = [int64]($guardBase * (100.0 + $SnapshotGrowthPct) / 100.0)
+                Write-Log "SERVER-VOLUME GUARD: no server-side snapshot listed — artifact reference $guardBase B taken from the most recent journal ($guardRefLog), growth margin $SnapshotGrowthPct %"
+            }
+        }
+        if ($guardBase -le 0) {
+            Write-Log "WARN: SERVER-VOLUME GUARD has no known artifact size (no server-side snapshot listed, no journal reference) — the floor alone is checked" 'WARN'
         }
         if ($guardFree -ge 0) {
             $guardProjected = $guardFree - $guardExpected
