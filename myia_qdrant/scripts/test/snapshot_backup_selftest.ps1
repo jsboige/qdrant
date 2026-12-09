@@ -293,6 +293,38 @@ $WhatIfPreference = $false; $serverVolumeGuard = 'unset'
 Assert ($serverVolumeGuard -eq 'PASS') "e) reuse -> no guard run (got '$serverVolumeGuard')"
 Assert (@($script:log | Where-Object { $_ -match 'SERVER-VOLUME GUARD' }).Count -eq 0) 'e) nothing logged under reuse'
 
+# f) 2026-12-09 — NO server-side snapshot listed (NO-TRANSIT deletes the artifact at the end of
+# every run) -> the reference size is recovered from the most recent nightly journal. Without
+# this the projection was "free" alone and the guard could pass a creation landing below the floor.
+$script:log = @(); $script:drives = @{}
+$script:drives['F:\'] = @{ Free = [int64](700 * $GB); Total = [int64](8001.42 * $GB) }
+$srvList = @{ result = @() }
+$reuse = $null; $WhatIfPreference = $false; $serverVolumeGuard = 'unset'
+$fakeLogs = Join-Path ([System.IO.Path]::GetTempPath()) ('qdrant-guard-selftest-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Path $fakeLogs -Force | Out-Null
+Set-Content -LiteralPath (Join-Path $fakeLogs 'snapshot-backup-20261208.log') -Encoding utf8 -Value @(
+    '[2026-12-08T06:17:03+01:00] [INFO] Snapshot created: name=c-1-2026-12-08-01-17-06-5.snapshot serverSize=301037046272',
+    '[2026-12-08T06:17:03+01:00] [INFO] Backup done')
+$LogDir = $fakeLogs
+. ([scriptblock]::Create($t5))
+Assert ($serverVolumeGuard -eq 'REFUSED') "f) journal reference used -> refused (got '$serverVolumeGuard')"
+Assert (@($script:log | Where-Object { $_ -match 'artifact reference 301037046272 B' }).Count -eq 1) 'f) journal reference logged'
+Assert (@($script:log | Where-Object { $_ -match '^\[ERROR\] FATAL: SERVER-VOLUME GUARD' }).Count -eq 1) 'f) refusal logged as FATAL'
+if ($fakeLogs.StartsWith([System.IO.Path]::GetTempPath()) -and (Test-Path -LiteralPath $fakeLogs)) {
+    Remove-Item -LiteralPath $fakeLogs -Recurse -Force
+}
+
+# g) no journal readable either -> unknown size, the floor alone is checked (fail-safe, as before).
+$script:log = @(); $script:drives = @{}
+$script:drives['F:\'] = @{ Free = [int64](700 * $GB); Total = [int64](8001.42 * $GB) }
+$srvList = @{ result = @() }
+$reuse = $null; $WhatIfPreference = $false; $serverVolumeGuard = 'unset'
+$LogDir = 'Z:\absent-guard-logs'
+. ([scriptblock]::Create($t5))
+Assert ($serverVolumeGuard -eq 'PASS') "g) no reference anywhere -> floor only, pass (got '$serverVolumeGuard')"
+Assert (@($script:log | Where-Object { $_ -match 'no journal reference' }).Count -eq 1) 'g) blind spot still announced'
+$LogDir = ''
+
 Write-Host 'T6  UPLOAD TOKEN REFRESH (gdrive_user_upload.ps1 : verification finale apres un envoi de ~9 h)'
 # Le jeton d'acces Drive vit expires_in = 3599 s (mesure 04/12) alors que l'envoi d'un cliche de
 # 277 Go dure ~9 h. Les PUT par tranches s'authentifient par l'URI de session resumable (pas
