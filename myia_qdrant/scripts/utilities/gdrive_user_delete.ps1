@@ -13,9 +13,11 @@
 #   gdrive_user_delete.ps1 -DeleteDay 2026-11-14 [-Machine myia-ai-01] [-Collection ...]
 #       -> supprime DEFINITIVEMENT <root>/<machine>/<collection>/<jour>/* + le dossier jour.
 #          Idempotent : jour deja absent -> ALREADY_ABSENT exit 0. Garde : >10 items -> refus (exit 5).
-#   gdrive_user_delete.ps1 -PurgeTrashSnapshots          -> LISTE les '*snapshot*' en corbeille (dry-run)
+#   gdrive_user_delete.ps1 -PurgeTrashSnapshots          -> LISTE les cliches de la collection en corbeille (dry-run)
 #   gdrive_user_delete.ps1 -PurgeTrashSnapshots -Execute -> les supprime DEFINITIVEMENT par ID
-#      (chirurgical : uniquement les noms contenant 'snapshot' ; jamais d'emptyTrash global)
+#      (chirurgical : seulement <collection>-<shard>-<date>-<n>.snapshot[.checksum] ; tout autre item
+#       en corbeille dont le nom contient 'snapshot' est compte a part et JAMAIS touche ; garde
+#       > 10 cliches -> refus (exit 5) ; jamais d'emptyTrash global)
 #
 # GARDE EN AMONT (inchangee) : l'appelant (qdrant_snapshot_backup.ps1) ne lance la retention
 # qu'APRES le SA gate (copies conservees confirmees server-side). Ce script ne supprime JAMAIS
@@ -81,12 +83,31 @@ function Remove-ApiFile([string]$FileId, [string]$Label) {
     }
 }
 
+function Select-TrashSnapshots {
+    # Partage une liste d'items Drive (la corbeille) en deux listes : les cliches de $Collection,
+    # reconnus au modele de nom <collection>-<shard>-<AAAA-MM-JJ-HH-MM-SS>-<n>.snapshot[.checksum],
+    # et tout le reste. La regle est ANCREE : une collection soeur dont le nom commence par le
+    # meme prefixe (ex. <collection>-archive-pre-drop-...) ne passe pas. Les deux listes restent des
+    # tableaux (PS 5.1 n'a pas de .Count sur un objet unique deroule).
+    param($Items, [string]$Collection)
+    $rx = [regex]('^' + [regex]::Escape($Collection) + '-\d+-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}-\d+\.snapshot(\.checksum)?$')
+    $mine = @(); $foreign = @()
+    foreach ($it in @($Items)) {
+        if ($null -eq $it) { continue }
+        if ($rx.IsMatch([string]$it.name)) { $mine += $it } else { $foreign += $it }
+    }
+    return @{ Mine = $mine; Foreign = $foreign }
+}
+
 # --- mode 1 : purge chirurgicale de la corbeille (uniquement nos snapshots) -------
 if ($PurgeTrashSnapshots) {
     # Relect. coord. 17/11 : 'name contains' de l'API Drive a une semantique de PREFIXE par
     # terme — '.snapshot' (avec point) peut rater des noms reels. On cherche 'snapshot' (plus
-    # large), la chirurgicalite vient du dry-run : la liste est montree AVANT -Execute, et
-    # 'screenshot' ne contient pas 'snapshot' (pas de faux positif de captures d'ecran).
+    # large), et la chirurgicalite vient du filtre de NOM (Select-TrashSnapshots) : la liste est
+    # montree AVANT -Execute, et seuls les cliches de $Collection sont retenus.
+    # Mesure 13/12 (dry-run reel) : le listage large rendait 28 items dont 26 ETRANGERS a la lane
+    # (dashboard-snapshot.json x19, tier-rank-snapshot-20261130.md x5, snapshot_site_state.php,
+    # snapshot_before_upgrade.json) : -Execute les aurait supprimes DEFINITIVEMENT.
     $q = [uri]::EscapeDataString("trashed=true and name contains 'snapshot'")
     $items = @()
     try {
@@ -97,15 +118,19 @@ if ($PurgeTrashSnapshots) {
             $items += @($page.files)
         }
     } catch { Write-Output "ERROR: listage corbeille echoue : $($_.Exception.Message)"; exit 3 }
-    Write-Output "TRASH_SNAPSHOTS: $($items.Count) item(s) 'snapshot' en corbeille"
+    $sel = Select-TrashSnapshots $items $Collection
+    Write-Output "TRASH_SNAPSHOTS: $($sel.Mine.Count) item(s) de $Collection en corbeille"
     $total = 0L
-    foreach ($i in $items) { Write-Output ("  {0} | {1} o" -f $i.name, $i.size); $total += [long]$i.size }
+    foreach ($i in $sel.Mine) { Write-Output ("  {0} | {1} o" -f $i.name, $i.size); $total += [long]$i.size }
     Write-Output ("TOTAL: {0} octets ({1} Go)" -f $total, [Math]::Round($total/1GB, 2))
+    if ($sel.Foreign.Count) { Write-Output "IGNORED: $($sel.Foreign.Count) item(s) 'snapshot' en corbeille qui ne sont pas des cliches de $Collection (laisses intacts)" }
+    if ($sel.Mine.Count -eq 0) { Write-Output 'NOTHING_TO_PURGE: aucun cliche de cette collection en corbeille'; exit 0 }
+    if ($sel.Mine.Count -gt 10) { Write-Output "ERROR: $($sel.Mine.Count) cliches de $Collection en corbeille (> 10) - garde : rien supprime, verifier la liste ci-dessus"; exit 5 }
     if (-not $Execute) { Write-Output 'DRY-RUN : ajouter -Execute pour supprimer definitivement ces items.'; exit 0 }
     $fail = 0
-    foreach ($i in $items) { if (-not (Remove-ApiFile $i.id $i.name)) { $fail++ } }
-    if ($fail) { Write-Output "PARTIAL: $($fail)/$($items.Count) echecs - relancer"; exit 5 }
-    Write-Output "PURGE_DONE: $($items.Count) items supprimes DEFINITIVEMENT de la corbeille"
+    foreach ($i in $sel.Mine) { if (-not (Remove-ApiFile $i.id $i.name)) { $fail++ } }
+    if ($fail) { Write-Output "PARTIAL: $fail/$($sel.Mine.Count) echecs - relancer"; exit 5 }
+    Write-Output "PURGE_DONE: $($sel.Mine.Count) items supprimes DEFINITIVEMENT de la corbeille"
     exit 0
 }
 

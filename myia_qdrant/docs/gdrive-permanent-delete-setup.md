@@ -75,6 +75,13 @@ comportement legacy (corbeille) + WARN dans le log.
 - Les deux fichiers `.gdrive_oauth*.json` sont **gitignorés** (vérifié dans `.gitignore`).
 - Le refresh token peut être révoqué à tout moment : console Google → Sécurité →
   Applications tierces avec accès au compte → retirer `qdrant-backup-retention`.
-- La purge de corbeille existante est **chirurgicale** : seuls les items nommés
-  `*.snapshot*` sont touchés (`-PurgeTrashSnapshots` liste d'abord, `-Execute` agit ;
-  jamais d'`emptyTrash` global — la corbeille n'appartient pas qu'à cette lane).
+- La purge de corbeille existante est **chirurgicale** : seuls les clichés de la collection de
+  cette lane sont touchés — noms de la forme `<collection>-<shard>-<AAAA-MM-JJ-HH-MM-SS>-<n>.snapshot[.checksum]`.
+  Tout autre item en corbeille dont le nom contient « snapshot » est compté à part (`IGNORED:`)
+  et jamais supprimé (`-PurgeTrashSnapshots` liste d'abord, `-Execute` agit ; garde : plus de
+  10 clichés ⇒ refus `exit 5` ; jamais d'`emptyTrash` global — la corbeille n'appartient pas
+  qu'à cette lane). **Mesuré le 13/12** : le listage large rendait 28 items dont 26 étrangers à
+  la lane (`dashboard-snapshot.json` ×19, `tier-rank-snapshot-20261130.md` ×5,
+  `snapshot_site_state.php`, `snapshot_before_upgrade.json`). Filet :
+  `scripts/test/gdrive_user_delete.selftest.ps1` (blocs réels extraits du script, un processus
+  enfant par cas — 32 contrôles, à lancer sous PS 5.1 ET 7).
