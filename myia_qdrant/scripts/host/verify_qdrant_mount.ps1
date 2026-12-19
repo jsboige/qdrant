@@ -9,7 +9,7 @@
       3) Container's /qdrant/storage est sur le meme device (/dev/sd*) que celui label qdrant-e
     Si derive detectee -> log + sortie code != 0. Si tout OK -> log INFO + exit 0.
 
-    Avec -Remediate : sur drift (codes 1-4), declenche la tache scheduled
+    Avec -Remediate : sur drift (codes 1-4, 9), declenche la tache scheduled
     Mount-Qdrant-VHDX (qui a RunLevel=Highest) via schtasks. Pas d'UAC popup :
     la tache cible est deja configuree avec privileges admin.
     Cooldown 15 min entre tentatives pour eviter les boucles si la remediation echoue.
@@ -56,8 +56,21 @@
             serie ; une ligne ESCALADE quand la serie atteint ProbeErrorEscalateAfter
       6   = PAUSE declaree : une sauvegarde WSL est en cours (marqueur $BackupMarkerPath).
             AUCUNE sonde wsl.exe/docker, AUCUNE remediation. Ce n'est ni un OK ni une derive.
-      9   = conteneur absent ou arrete (preuve Docker)         (REMEDIATE-ELIGIBLE)
+      9   = conteneur absent, arrete ou EN BOUCLE DE REDDEMARRAGE (preuve Docker ;
+            status CONTAINER_RESTARTING depuis le 12/12)           (REMEDIATE-ELIGIBLE)
       124 = self-timeout : un appel wsl/docker a hang > SelfTimeoutSeconds (force-exit)
+
+    Update 2026-12-19 (D2 -- panne du 12/12/2026) : un conteneur en BOUCLE DE REDDEMARRAGE (porte
+    anti-split-brain de l'entrypoint : le compose up a binde le rootfs) est une PREUVE POSITIVE de
+    panne, pas un etat inconnu. Il etait classe "unknown-count" (Running=true, docker exec =>
+    "Container ... is restarting") : 174 sondes de 03:08:53 a 08:56:05 en PROBE_ERROR, aucune
+    remediation, 5 h 47, et une ESCALADE accusant "sonde wsl.exe ... l'instrument est en panne".
+    Desormais : State.Restarting=true (repli : texte "is restarting" de docker exec) => status
+    CONTAINER_RESTARTING, code 9, remediation par le canal EXISTANT (TryRemediate + cooldown) des
+    la 1re sonde ; la serie probe_error_streak compte les observations consecutives de la boucle et
+    porte l'ESCALADE a ProbeErrorEscalateAfter (la remediation n'a pas suffi). Une sonde wsl.exe
+    sourde + boucle = meme remediation (preuve Docker seule, comme absent/arrete). Un moteur Docker
+    injoignable reste un etat INCONNU (code 5) : une sonde sourde n'est jamais une panne.
 
     Update 2026-11-30 (roo-extensions #2450 point 1 -- pause pendant la sauvegarde WSL) :
     Backup-Ubuntu-WSL (tache mensuelle, RunLevel Limited) fait `wsl --shutdown` puis
@@ -264,6 +277,8 @@ function NotifyEvent {
 
 # Echecs consecutifs de la sonde (wsl.exe n'a pas execute la commande Linux), portes par le
 # fichier d'etat : tout run dont la sonde repond reecrit l'etat sans ce champ -> remise a zero.
+# Depuis le 12/12 (D2/D3) la meme serie compte aussi les observations CONSECUTIVES d'un etat
+# prouve (conteneur en boucle de redemarrage, alias PID-1 absent) : elle porte l'ESCALADE.
 $prevStreak = 0
 $prevStatus = ""
 if (Test-Path $stateFile) {
@@ -283,6 +298,8 @@ function Get-DockerVerdict {
     #   low:<n>       : conteneur running, compteur LU, < MinCollections (preuve positive de derive)
     #   unknown       : inspect en erreur autre (moteur injoignable, timeout)  -- ETAT INCONNU
     #   unknown-count : running mais compteur illisible (docker exec en echec) -- ETAT INCONNU, jamais 0
+    #   restarting    : le moteur declare le conteneur en boucle de redemarrage (State.Restarting=true ;
+    #                   repli : "is restarting" de docker exec)  -- PREUVE POSITIVE de panne (D2, 12/12)
     $insp = & docker.exe inspect $Container --format '{{.State.Running}}' 2>&1
     $inspRc = $LASTEXITCODE
     $inspStr = ($insp | Out-String).Trim()
@@ -291,11 +308,21 @@ function Get-DockerVerdict {
         return @{ state = "unknown"; count = $null; raw = $inspStr }
     }
     if ($inspStr -ne "true") { return @{ state = "stopped"; count = $null; raw = $inspStr } }
+    # D2 (12/12) : Running reste VRAI pendant la boucle de redemarrage (moteur Docker) -- l'ancien
+    # chemin tombait donc sur docker exec ("Container ... is restarting") et qualifiait l'etat
+    # d'inconnu. Le moteur dit lui-meme ce qu'il fait : c'est une mesure, pas un texte d'erreur.
+    $rst = & docker.exe inspect $Container --format '{{.State.Restarting}}' 2>&1
+    $rstRc = $LASTEXITCODE
+    $rstStr = ($rst | Out-String).Trim()
+    if ($rstRc -eq 0 -and $rstStr -eq "true") { return @{ state = "restarting"; count = $null; raw = "State.Restarting=true" } }
     $cnt = & docker.exe exec $Container sh -c "ls //qdrant/storage/collections/ 2>/dev/null | wc -l" 2>&1
     $cntRc = $LASTEXITCODE
     $cntStr = ($cnt | Out-String).Trim()
     $cntClean = $cntStr -replace "[^0-9]", ""
-    if ($cntRc -ne 0 -or $cntClean -notmatch "^\d+$") { return @{ state = "unknown-count"; count = $null; raw = $cntStr } }
+    if ($cntRc -ne 0 -or $cntClean -notmatch "^\d+$") {
+        # Repli mesure le 12/12 (174 fois) : la boucle a commence entre les deux inspect.
+        if ($cntRc -ne 0 -and $cntStr -match "is restarting") { return @{ state = "restarting"; count = $null; raw = $cntStr } }
+        return @{ state = "unknown-count"; count = $null; raw = $cntStr } }
     $n = [int]$cntClean
     if ($n -lt $MinCollections) { return @{ state = "low:$n"; count = $n; raw = $cntStr } }
     return @{ state = "ok:$n"; count = $n; raw = $cntStr }
@@ -315,8 +342,10 @@ function ProbeUnknown {
     $details = @{ probe = $Probe; unreadable = $What; raw = $rawOne; docker = $docker.state; probe_error_streak = $streak }
     $line = "PROBE_ERROR $Probe ($streak/$ProbeErrorEscalateAfter): $What (docker=$($docker.state) raw=$rawOne)"
     if ($streak -eq $ProbeErrorEscalateAfter) {
-        Log "$line -- ESCALADE : sonde wsl.exe illisible $streak fois de suite, l'instrument est en panne (voir Maintenance #380)" "ERROR"
-        NotifyEvent -EventId 905 -Type "WARNING" -Message "QdrantWatchdog : sonde wsl.exe illisible $streak fois de suite ($Probe). Aucune remediation decidee. Voir C:\ProgramData\maint-scripts\logs\verify-qdrant-mount.log"
+        # D2 (12/12) : la cause nommee est celle de LA sonde. Ce jour-la la ligne disait "sonde wsl.exe
+        # ... l'instrument est en panne" pour une sonde "docker" saine : le conteneur bouclait.
+        Log "$line -- ESCALADE : sonde $Probe illisible $streak fois de suite, l'instrument est en panne (voir Maintenance #380)" "ERROR"
+        NotifyEvent -EventId 905 -Type "WARNING" -Message "QdrantWatchdog : sonde $Probe illisible $streak fois de suite. Aucune remediation decidee. Voir C:\ProgramData\maint-scripts\logs\verify-qdrant-mount.log"
     } else {
         Log "$line -- etat inconnu" "WARN"
     }
@@ -329,6 +358,14 @@ function ProbeUnknown {
     if ($docker.state -eq "absent" -or $docker.state -eq "stopped") {
         WriteState -ExitCode 9 -Status "CONTAINER_DOWN" -Data $details
         TryRemediate -ExitCode 9 -Status "CONTAINER_DOWN"
+        exit 9
+    }
+    if ($docker.state -eq "restarting") {
+        # D2 : la preuve Docker vaut seule (comme absent/arrete) -- la sonde wsl.exe sourde
+        # n'est pas une panne, la boucle du conteneur en est une.
+        Log "CONTAINER_RESTARTING ($streak/$ProbeErrorEscalateAfter): container $Container en boucle de redemarrage (State.Restarting=true) -- preuve Docker positive, remediation" "ERROR"
+        WriteState -ExitCode 9 -Status "CONTAINER_RESTARTING" -Data $details
+        TryRemediate -ExitCode 9 -Status "CONTAINER_RESTARTING"
         exit 9
     }
     if ($docker.state -like "low:*") {
@@ -348,6 +385,36 @@ function Test-ContainerDown {
     WriteState -ExitCode 9 -Status "CONTAINER_DOWN" -Data @{ device = $ubuntuDev; label = $labelStr; container_state = $Raw }
     NotifyEvent -EventId 909 -Type "WARNING" -Message "Container $Container absent ou non running (docker=$Raw). Mount Ubuntu OK ($ubuntuDev label=$labelStr) mais qdrant indisponible."
     TryRemediate -ExitCode 9 -Status "CONTAINER_DOWN"
+    exit 9
+}
+
+function Test-ContainerRestarting {
+    # D2 (panne du 12/12/2026) : conteneur en BOUCLE DE REDDEMARRAGE = preuve POSITIVE de panne,
+    # donnee par le moteur Docker lui-meme (State.Restarting=true ; repli : "is restarting" de
+    # docker exec). Ce n'est PAS un etat inconnu : le moteur dit que le conteneur ne tient pas.
+    # Ce jour-la 174 sondes (03:08:53 -> 08:56:05) l'ont classe "unknown-count" => PROBE_ERROR,
+    # AUCUNE remediation, 5 h 47 ; l'ESCALADE du 3e rang accusait l'instrument.
+    # Remede = Mount-Qdrant-VHDX, par le canal EXISTANT du code 9 (TryRemediate + cooldown) : sa
+    # Phase 6 lit health=unhealthy sur un conteneur en boucle => "preuve positive de panne,
+    # recreate" => compose down/up + nettoyage des shims perimes (mesure 3/3 : logs des 12/12
+    # 08:54:28, 14/12 03:18:11 et 03:34:11). Un conteneur retabli entre-temps sort par la voie
+    # idempotente (aucun geste). La serie probe_error_streak compte les observations CONSECUTIVES
+    # de la boucle et porte l'ESCALADE a ProbeErrorEscalateAfter : la remediation n'a pas suffi.
+    param([string]$Raw)
+    $streak = $prevStreak + 1
+    $rawOne = (([string]$Raw) -replace "\0", "" -replace "[\r\n]+", " | ")
+    if ($rawOne.Length -gt 160) { $rawOne = $rawOne.Substring(0, 160) + "..." }
+    $line = "CONTAINER_RESTARTING ($streak/$ProbeErrorEscalateAfter): container $Container en boucle de redemarrage (docker=$rawOne) -- preuve Docker positive, remediation"
+    $details = @{ device = $ubuntuDev; label = $labelStr; container_state = "restarting"; raw = $rawOne; probe_error_streak = $streak }
+    if ($streak -eq $ProbeErrorEscalateAfter) {
+        Log "$line -- ESCALADE : $streak sondes consecutives en boucle, la remediation n'a pas suffi (12/12 : 174 sondes sans remediation)" "ERROR"
+        NotifyEvent -EventId 906 -Type "ERROR" -Message "QdrantWatchdog : container $Container en boucle de redemarrage sur $streak sondes consecutives, la remediation n'a pas suffi. Voir C:\ProgramData\maint-scripts\logs\verify-qdrant-mount.log"
+    } else {
+        Log $line "ERROR"
+        NotifyEvent -EventId 906 -Type "WARNING" -Message "Container $Container en boucle de redemarrage (docker=$rawOne). Mount Ubuntu OK ($ubuntuDev label=$labelStr) mais qdrant indisponible : tache Mount-Qdrant-VHDX declenchee."
+    }
+    WriteState -ExitCode 9 -Status "CONTAINER_RESTARTING" -Data $details
+    TryRemediate -ExitCode 9 -Status "CONTAINER_RESTARTING"
     exit 9
 }
 
@@ -431,6 +498,7 @@ if ($labelStr -ne $ExpectedLabel) {
 # Un echec de docker inspect/exec est un etat INCONNU (code 5), jamais un compteur a -1.
 $docker = Get-DockerVerdict
 if ($docker.state -eq "absent" -or $docker.state -eq "stopped") { Test-ContainerDown -Raw $docker.raw }
+if ($docker.state -eq "restarting") { Test-ContainerRestarting -Raw $docker.raw }
 if ($docker.state -eq "unknown" -or $docker.state -eq "unknown-count") { ProbeUnknown -Probe "docker" -What "Docker illisible ($($docker.state))" -Raw $docker.raw }
 $collCount = $docker.count
 if ($docker.state -like "low:*") {
