@@ -76,9 +76,29 @@
       - conteneur a remettre en route (absent, arrete, unhealthy, compteur < 50) : la remise en
         route n'est PAS bloquee par un alias KO -- la porte sentinel de l'entrypoint tranche au
         moment du bind ; si le conteneur finit healthy avec un alias prouve KO => exit 11.
+
+    Update 2026-12-19 (D1 -- panne du 12/12/2026, Windows Update a redemarre le poste a 03:00) : la
+    Phase 6 attendait Docker dans un budget compte en ITERATIONS (180 x 2 s + duree des sondes =
+    9 min 12 s reelles, annoncees "apres 180s"), sans dire quelle condition manquait, puis sortait
+    en 7 SANS composer et sans nouvel essai -- alors que le moteur Docker repondait depuis 03:08:53
+    (journal de Verify-Qdrant-Mount) et que qdrant_production bouclait sur la porte sentinel :
+    5 h 56 de panne. Desormais :
+      - budget en SECONDES REELLES (chronometre), etat de CHAQUE condition (moteur, proxy UNC,
+        socket bind-mount) journalise toutes les 30 s et a la fin de chaque fenetre ;
+      - reessai : une 2e fenetre (-DockerRetrySec, defaut 60 s) quand la 1re s'epuise ;
+      - JAMAIS d'abandon sans compose : moteur Docker joignable => le compose est TENTE meme si
+        le proxy (UNC) ou la socket bind-mount tardent. Les gardes fail-closed d'aval sont inchangees
+        (verdict du conteneur par Docker : etat inconnu = aucun geste ; alias prouve KO = exit 11).
+    exit 7 reste reserve au moteur Docker injoignable apres les deux fenetres ; la garde
+    Verify-Qdrant-Mount relance alors cette tache des que le moteur revient (conteneur en boucle,
+    arrete ou absent = preuve positive Docker).
+    PLAFOND : la tache Mount-Qdrant-VHDX porte ExecutionTimeLimit=PT10M (lu le 19/12/2026). Une
+    execution du 12/12 a fini a 9 min 42 s SANS composer ; 180 s + 60 s laissent au compose sa
+    marge (down <= 100 s, sante <= 150 s, mesures du 12/12). Ne pas allonger ces budgets sans
+    revoir ce plafond : une tache tuee entre le down et le up laisse le conteneur REMOVED.
     Codes de sortie : 0 OK · 2 non admin · 3 VHDX · 4 device · 5 montage · 6 mauvais store (label) ·
-    7 Docker non pret · 8 pas healthy apres restart · 10 etat INCONNU (mesure manquante) ·
-    11 alias /srv/qdrant-e prouve KO.
+    7 moteur Docker injoignable apres l attente et son reessai · 8 pas healthy apres restart ·
+    10 etat INCONNU (mesure manquante) · 11 alias /srv/qdrant-e prouve KO.
 #>
 
 [CmdletBinding()]
@@ -90,6 +110,9 @@ param(
     [string]$ComposePath = "D:\qdrant\myia_qdrant\docker-compose.production.yml",
     [int]$WaitSeconds    = 30,
     [int]$DockerWaitSec  = 180,
+    # D1 (12/12) : duree REELLE de la 1re fenetre d'attente Docker ; le reessai (2e fenetre) dure
+    # DockerRetrySec. Les deux s'additionent : voir le PLAFOND ExecutionTimeLimit=PT10M en tete.
+    [int]$DockerRetrySec = 60,
     [switch]$SkipDocker,
     # Maintenance #380 : la sentinelle lue a travers l'alias (ou un namespace proxy dont le
     # sentinel vaut 285) prouve que le store est le bon. Dans ce cas seulement, "healthy" mais
@@ -457,7 +480,7 @@ if ($SkipDocker) {
     exit 0
 }
 
-Log "Phase 6: Wait Docker Desktop ready (timeout=${DockerWaitSec}s)..."
+Log "Phase 6: Wait Docker Desktop ready (fenetres ${DockerWaitSec}s + ${DockerRetrySec}s reelles)..."
 # Docker emet des warnings sur stderr qui sous $ErrorActionPreference=Stop deviennent terminating.
 # On switch en Continue pour tout le bloc Phase 6 (le script exit ensuite).
 $ErrorActionPreference = "Continue"
@@ -481,20 +504,56 @@ $uncProbe = "\\wsl.localhost\$Distro\mnt\qdrant-e\qdrant_data\storage\raft_state
 # qui n'existe plus) pour rester compatible toutes versions de Docker Desktop.
 $sockNew = "/mnt/wsl/docker-desktop/shared-sockets/guest-services/distro-services/ubuntu.sock"
 $sockOld = "/run/guest-services/distro-services/ubuntu.sock"
-for ($i = 0; $i -lt $DockerWaitSec; $i++) {
-    Start-Sleep -Seconds 2
-    $null = & docker.exe ps -q 2>&1
-    if ($LASTEXITCODE -ne 0) { continue }
-    if (-not (Test-Path $uncProbe -ErrorAction SilentlyContinue)) { continue }
-    & wsl.exe -d $Distro -- bash -c "test -S '$sockNew' || test -S '$sockOld'" 2>$null
-    if ($LASTEXITCODE -ne 0) { continue }
-    $dockerReady = $true
-    break
+# D1 (panne du 12/12/2026, detail en tete) : budget en secondes REELLES, etat de chaque condition
+# journalise, reessai (2e fenetre), et jamais d'abandon sans compose quand le moteur repond.
+# Une condition n'est mesuree que si la precedente est OK : les trois drapeaux sont remis a zero
+# a chaque tour pour que l'etat journalise soit bien celui du DERNIER tour.
+function Get-DockerWaitState {
+    "moteur=$(if ($engineOk) { 'OK' } else { 'KO' }) proxy-UNC=$(if ($uncOk) { 'OK' } else { 'KO' }) socket=$(if ($sockOk) { 'OK' } else { 'KO' })"
 }
-if (-not $dockerReady) {
-    FailExit -Code 7 -EventId 709 -Message "Docker engine + user-distro proxy + bind-mount service non prets apres ${DockerWaitSec}s (UNC probe: $uncProbe ; SOCK probe linux: $sockNew | $sockOld). Mount Ubuntu OK mais qdrant ne peut pas demarrer."
+$engineOk = $false
+$uncOk = $false
+$sockOk = $false
+$dockerPasses = 0
+$nextProgressAt = 30
+$dockerWaitWatch = [Diagnostics.Stopwatch]::StartNew()
+for ($pass = 1; $pass -le 2 -and -not $dockerReady; $pass++) {
+    $dockerPasses = $pass
+    $passBudget = $DockerWaitSec
+    if ($pass -gt 1) { $passBudget = $DockerRetrySec }
+    $passStart = $dockerWaitWatch.Elapsed.TotalSeconds
+    while (($dockerWaitWatch.Elapsed.TotalSeconds - $passStart) -lt $passBudget) {
+        Start-Sleep -Seconds 2
+        $engineOk = $false; $uncOk = $false; $sockOk = $false
+        $null = & docker.exe ps -q 2>&1
+        $engineOk = ($LASTEXITCODE -eq 0)
+        if ($engineOk) {
+            $uncOk = [bool](Test-Path $uncProbe -ErrorAction SilentlyContinue)
+            if ($uncOk) {
+                & wsl.exe -d $Distro -- bash -c "test -S '$sockNew' || test -S '$sockOld'" 2>$null
+                $sockOk = ($LASTEXITCODE -eq 0)
+                if ($sockOk) { $dockerReady = $true; break }
+            }
+        }
+        if ($dockerWaitWatch.Elapsed.TotalSeconds -ge $nextProgressAt) {
+            Log "  attente Docker : $([int]$dockerWaitWatch.Elapsed.TotalSeconds) s ecoulees, $(Get-DockerWaitState)" "INFO"
+            $nextProgressAt += 30
+        }
+    }
+    if (-not $dockerReady) {
+        Log "attente Docker, fenetre $pass/2 epuisee ($([int]($dockerWaitWatch.Elapsed.TotalSeconds - $passStart)) s) : $(Get-DockerWaitState)" "WARN"
+    }
 }
-Log "Docker + user-distro proxy + bind-mount service ready (apres $($i*2)s)"
+if ($dockerReady) {
+    Log "Docker + user-distro proxy + bind-mount service ready (apres $([int]$dockerWaitWatch.Elapsed.TotalSeconds) s reelles, fenetre $dockerPasses)"
+} elseif ($engineOk) {
+    # Le moteur repond : les deux autres sondes sont des PROXY de disponibilite, pas la condition
+    # elle-meme (12/12 : moteur OK des 03:08:53, abandon a 03:15:39). La boucle `compose up` retente
+    # deja sur la race bind-mount ; en aval la decision de restart reste celle du verdict Docker.
+    Log "moteur Docker joignable mais proxy (UNC) ou socket bind-mount non prets apres $([int]$dockerWaitWatch.Elapsed.TotalSeconds) s reelles et $dockerPasses fenetre(s) ($(Get-DockerWaitState)) : le compose est TENTE quand meme -- jamais d abandon sans compose (panne du 12/12)" "WARN"
+} else {
+    FailExit -Code 7 -EventId 709 -Message "moteur Docker injoignable apres $([int]$dockerWaitWatch.Elapsed.TotalSeconds) s reelles et $dockerPasses fenetre(s) d attente ($(Get-DockerWaitState) ; UNC probe: $uncProbe ; SOCK probe linux: $sockNew | $sockOld). Mount Ubuntu OK mais qdrant ne peut pas demarrer sans Docker : AUCUN compose tente. La garde Verify-Qdrant-Mount relancera cette tache quand le moteur reviendra."
+}
 
 # Le meme alias doit exister DANS le namespace de montage du proxy Docker Desktop.
 # Mesure 03/11/2026 : le bind /srv-qdrant-e existe dans PID-1 (sentinel 285) mais

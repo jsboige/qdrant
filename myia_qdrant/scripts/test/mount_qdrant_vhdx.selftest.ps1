@@ -315,5 +315,47 @@ foreach ($c in $finCases) {
     Write-Host ("[7] cas {0,-3} exit={1,3} ko={2} -> {3}" -f $c.Id, $rc, $c.Ko, $last)
     if (-not $ok) { $fail++; Write-Host "    FAIL (attendu exit=$($c.Exit), [$($c.Lvl)])"; $script:Logs | ForEach-Object { Write-Host "      $_" } }
 }
+# --- 8) Phase 6 : attente Docker (D1, panne du 12/12) -- code REEL extrait, sondes factices ---
+# Avant : budget compte en iterations (180 x 2 s + sondes = 9 min 12 s reelles, annoncees "apres
+# 180s"), un seul essai, et exit 7 SANS compose des qu'une condition secondaire manquait -- alors
+# que le moteur Docker repondait (03:08:53 -> 03:15:39). Start-Sleep, Test-Path, docker.exe et
+# wsl.exe sont factices et LOCAUX au bloc ci-dessous ; la boucle tourne sur le chronometre REEL
+# avec des fenetres de 0,3 s. Verifie : budget reel, reessai, moteur joignable => compose TENTE
+# (aucun exit 7), moteur injoignable => exit 7 portant l'etat des trois conditions.
+$p8s = $text.IndexOf('$dockerReady = $false')
+$p8e = $text.IndexOf('# Le meme alias doit exister DANS le namespace de montage du proxy Docker Desktop.')
+if ($p8s -lt 0 -or $p8e -lt 0 -or $p8e -le $p8s) { Write-Host "[8] marqueurs de l attente Docker INTROUVABLES"; exit 1 }
+$p8 = $text.Substring($p8s, $p8e - $p8s)
+& {
+    $Distro = 'Ubuntu'
+    $DockerWaitSec = 0.3; $DockerRetrySec = 0.3      # fenetres reelles de 0,3 s au lieu de 180 s + 60 s
+    function Start-Sleep { param($Seconds) $script:Sleeps++ }
+    function Test-Path { [CmdletBinding()] param([string]$Path) [bool]$script:UncOk }
+    # Le moteur repond a partir de la fenetre $script:EngineFromPass (9 = jamais).
+    function docker.exe { $global:LASTEXITCODE = $(if ($script:EngineFromPass -le $pass) { 0 } else { 1 }) }
+    function wsl.exe { $global:LASTEXITCODE = $(if ($script:SockOk) { 0 } else { 1 }) }
+    function Log { param($msg, $lvl = 'INFO') $script:Logs8 += "[$lvl] $msg" }
+    function FailExit { param([int]$Code, [int]$EventId, [string]$Message) $script:Logs8 += "[ERROR] $Message"; throw "EXIT:$Code" }
+    $p8cases = @(
+        @{ Id = 'P'; FromPass = 1; Unc = $true;  Sock = $true;  Exit = 0; Passes = 1; Lvl = 'INFO';  Txt = 'ready';            Note = 'les 3 conditions des la 1re fenetre => pret, 1 passe' },
+        @{ Id = 'X'; FromPass = 1; Unc = $false; Sock = $true;  Exit = 0; Passes = 2; Lvl = 'WARN';  Txt = 'compose est TENTE'; Note = '12/12 : moteur OK, proxy UNC jamais pret => reessai puis compose TENTE, aucun exit 7' },
+        @{ Id = 'S'; FromPass = 1; Unc = $true;  Sock = $false; Exit = 0; Passes = 2; Lvl = 'WARN';  Txt = 'compose est TENTE'; Note = 'idem, socket bind-mount jamais prete' },
+        @{ Id = 'Z'; FromPass = 9; Unc = $true;  Sock = $true;  Exit = 7; Passes = 2; Lvl = 'ERROR'; Txt = 'moteur=KO';         Note = 'moteur jamais joignable => exit 7 APRES le reessai, etat des conditions dans le message' },
+        @{ Id = 'R'; FromPass = 2; Unc = $true;  Sock = $true;  Exit = 0; Passes = 2; Lvl = 'INFO';  Txt = 'ready';            Note = 'reessai : moteur muet en fenetre 1, pret en fenetre 2' }
+    )
+    foreach ($c in $p8cases) {
+        $script:EngineFromPass = $c.FromPass; $script:UncOk = $c.Unc; $script:SockOk = $c.Sock
+        $script:Logs8 = @(); $script:Sleeps = 0
+        $rc = 0; $err = ''
+        try { . ([ScriptBlock]::Create($p8)) } catch { $err = $_.Exception.Message; if ($err -match '^EXIT:(\d+)$') { $rc = [int]$matches[1] } else { $rc = -99 } }
+        $last = $script:Logs8 | Select-Object -Last 1
+        $ok = ($rc -eq $c.Exit) -and ($dockerPasses -eq $c.Passes) -and $last.StartsWith("[$($c.Lvl)]") -and ($last -like "*$($c.Txt)*")
+        # un parcours de 2 fenetres laisse la trace de la 1re fenetre epuisee
+        if ($rc -eq 0 -and $c.Passes -gt 1 -and (($script:Logs8 -join ' ') -notmatch 'fenetre 1/2 epuisee')) { $ok = $false }
+        Write-Host ("[8] cas {0,-2} exit={1,3} passes={2} -> {3} ({4})" -f $c.Id, $rc, $dockerPasses, $(if ($ok) { 'PASS' } else { 'FAIL' }), $c.Note)
+        if (-not $ok) { $script:fail++; Write-Host "    FAIL (attendu exit=$($c.Exit), passes=$($c.Passes), [$($c.Lvl)] *$($c.Txt)*) erreur: $err" }
+        $script:Logs8 | ForEach-Object { Write-Host "      $_" }
+    }
+}
 Write-Host "RESULTAT : $(if ($fail -eq 0) { 'TOUT PASS' } else { "$fail ECHEC(S)" })"
 exit $fail
