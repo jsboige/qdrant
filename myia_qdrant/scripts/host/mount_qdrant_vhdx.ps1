@@ -96,6 +96,16 @@
     execution du 12/12 a fini a 9 min 42 s SANS composer ; 180 s + 60 s laissent au compose sa
     marge (down <= 100 s, sante <= 150 s, mesures du 12/12). Ne pas allonger ces budgets sans
     revoir ce plafond : une tache tuee entre le down et le up laisse le conteneur REMOVED.
+
+    Update 2026-12-19 (D3 -- meme panne) : le resultat de la Phase 4b (alias /srv/qdrant-e repare
+    dans PID-1) vivait dans l instance de la distro qui l avait executee. Le 12/12 : repare a
+    08:53:08, instance Ubuntu remplacee 33 s plus tard (08:53:47), Docker pret a 08:54:26 -- le
+    compose est parti SANS alias dans PID-1, absent jusqu'a 09:45:20. Desormais la Phase 4b est la
+    fonction Repair-Pid1Alias, appelee ici puis REJOUEE une fois quand Docker est reellement pret,
+    juste avant le compose (idempotente). Un rejeu sans reponse (sonde sourde) ne change RIEN :
+    ni preuve positive ni preuve negative de la Phase 4b n'est effacee par une sonde muette ; un
+    rejeu OK efface une preuve negative devenue perimee ; un rejeu KO en pose une (exit 11 par la
+    decision de la Phase 6, garde #376 inchangee).
     Codes de sortie : 0 OK · 2 non admin · 3 VHDX · 4 device · 5 montage · 6 mauvais store (label) ·
     7 moteur Docker injoignable apres l attente et son reessai · 8 pas healthy apres restart ·
     10 etat INCONNU (mesure manquante) · 11 alias /srv/qdrant-e prouve KO.
@@ -374,31 +384,55 @@ if [ "$sz2" = "$expected" ]; then echo "alias-ok:repare"; else echo "alias-ko:$s
 # CR-proof : voir $nsScript ci-dessous (lecon 31/10) -- strip des \r AVANT l'encodage.
 $aliasScriptLf = $aliasScript -replace "`r", ""
 $aliasB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($aliasScriptLf))
-$aliasVerdict = ""
-$aliasRc = $null
-for ($attempt = 1; $attempt -le 3; $attempt++) {
-    $aliasOut = & wsl.exe -d $Distro -u root -- nsenter -t 1 -m -- bash -c "echo $aliasB64 | base64 -d | bash" 2>&1
-    $aliasRc = $LASTEXITCODE
-    $aliasVerdict = [string](@((($aliasOut | Out-String).Trim() -split "`r?`n") | Where-Object { $_ -match "^alias-(ok|ko):" }) | Select-Object -First 1)
-    # Maintenance #376 : seul alias-ok arrete la boucle. Un verdict alias-ko RECOMMENCE (chaque
-    # tentative relance la reparation du payload) -- c'est le sens de "apres retries" ; une sonde
-    # sourde (aucune ligne de verdict) reste sans verdict : ce n'est ni un ok ni un ko.
-    if ($aliasVerdict -match "^alias-ok:") { break }
+# D3 (panne du 12/12/2026) : ce bloc est une FONCTION, jouee DEUX fois. Phase 4b l'appelle ici ;
+# apres l'attente Docker (Phase 6) elle est rejouee UNE fois, juste avant le compose. Mesure du
+# 12/12 : "alias-ok:repare" a 08:53:08, l'instance Ubuntu qui portait le resultat a ete remplacee
+# 33 s plus tard (08:53:47), Docker pret a 08:54:26 -- le compose est parti SANS alias dans PID-1,
+# reste absent jusqu'a 09:45:20. Le rejeu est la meme charge idempotente (alias sain =
+# make-shared seulement). Un rejeu sourd ne change RIEN : le verdict de la Phase 4b est conserve
+# (une sonde muette n'efface ni preuve positive ni preuve negative) ; un rejeu OK efface une preuve
+# negative de la Phase 4b devenue perimee ; un rejeu KO en pose une (exit 11 par la decision de la
+# Phase 6, garde #376 inchangee).
+function Repair-Pid1Alias {
+    param([switch]$Replay)
+    $ctx = ""
+    if ($Replay) { $ctx = "Rejeu " }
+    $aliasVerdict = ""
+    $aliasRc = $null
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        $aliasOut = & wsl.exe -d $Distro -u root -- nsenter -t 1 -m -- bash -c "echo $aliasB64 | base64 -d | bash" 2>&1
+        $aliasRc = $LASTEXITCODE
+        $aliasVerdict = [string](@((($aliasOut | Out-String).Trim() -split "`r?`n") | Where-Object { $_ -match "^alias-(ok|ko):" }) | Select-Object -First 1)
+        # Maintenance #376 : seul alias-ok arrete la boucle. Un verdict alias-ko RECOMMENCE (chaque
+        # tentative relance la reparation du payload) -- c'est le sens de "apres retries" ; une sonde
+        # sourde (aucune ligne de verdict) reste sans verdict : ce n'est ni un ok ni un ko.
+        if ($aliasVerdict -match "^alias-ok:") { break }
+    }
+    if ($aliasVerdict -match "^alias-ok:") {
+        if ($Replay -and $script:AliasKo -and $script:AliasKoDetail -like "PID-1 :*") {
+            Log "Rejeu : la preuve negative de la Phase 4b ($($script:AliasKoDetail)) est perimee -- l alias est valide dans PID-1 maintenant" "WARN"
+            $script:AliasKo = $false
+            $script:AliasKoDetail = ""
+        }
+        $script:AliasVerified = $true
+        Log "${ctx}Alias $aliasPoint -> $MountPoint verifie par le sentinel ($($aliasVerdict.Split(':')[1]), tentative $attempt)" "OK"
+    } elseif ($aliasVerdict) {
+        # Maintenance #376 : preuve NEGATIVE apres les tentatives (la boucle ne s'arrete pas sur un ko).
+        # On continue -- la Phase 5 diagnostique le point de montage par device, et un conteneur a
+        # remettre en route doit l'etre -- mais aucune sortie "OK sans geste" ne sera plus possible :
+        # la decision de la Phase 6 sort par le code 11.
+        $script:AliasKo = $true
+        $script:AliasKoDetail = "PID-1 : $aliasVerdict apres $($attempt - 1) tentative(s)"
+        if ($Replay) { $script:AliasKoDetail += " (rejeu)" }
+        $script:AliasVerified = $false
+        Log "${ctx}Alias $aliasPoint -> $MountPoint NON VERIFIE apres bind : $aliasVerdict ($($attempt - 1) tentative(s)) -- preuve negative, sortie sans geste refusee (exit 11) ; un compose up binderait le rootfs" "ERR"
+    } elseif ($Replay) {
+        Log "Rejeu alias $aliasPoint -> $MountPoint : sonde sourde (wsl.exe sans reponse, rc=$aliasRc) apres $($attempt - 1) tentative(s) -- AUCUN geste ; verdict de la Phase 4b conserve (verifie=$($script:AliasVerified), prouve KO=$($script:AliasKo))" "WARN"
+    } else {
+        Log "Alias $aliasPoint -> $MountPoint : sonde sourde (wsl.exe sans reponse, rc=$aliasRc) apres $($attempt - 1) tentative(s) -- AUCUN geste, etat INCONNU ; le sweep verifie les 2 namespaces" "WARN"
+    }
 }
-if ($aliasVerdict -match "^alias-ok:") {
-    $script:AliasVerified = $true
-    Log "Alias $aliasPoint -> $MountPoint verifie par le sentinel ($($aliasVerdict.Split(':')[1]), tentative $attempt)" "OK"
-} elseif ($aliasVerdict) {
-    # Maintenance #376 : preuve NEGATIVE apres les tentatives (la boucle ne s'arrete pas sur un ko).
-    # On continue -- la Phase 5 diagnostique le point de montage par device, et un conteneur a
-    # remettre en route doit l'etre -- mais aucune sortie "OK sans geste" ne sera plus possible :
-    # la decision de la Phase 6 sort par le code 11.
-    $script:AliasKo = $true
-    $script:AliasKoDetail = "PID-1 : $aliasVerdict apres $($attempt - 1) tentative(s)"
-    Log "Alias $aliasPoint -> $MountPoint NON VERIFIE apres bind : $aliasVerdict ($($attempt - 1) tentative(s)) -- preuve negative, sortie sans geste refusee (exit 11) ; un compose up binderait le rootfs" "ERR"
-} else {
-    Log "Alias $aliasPoint -> $MountPoint : sonde sourde (wsl.exe sans reponse, rc=$aliasRc) apres $($attempt - 1) tentative(s) -- AUCUN geste, etat INCONNU ; le sweep verifie les 2 namespaces" "WARN"
-}
+Repair-Pid1Alias
 
 # --- Phase 5: Verification PAR DEVICE (label), pas seulement compte collections ---
 # Lecon 24/05: le rootfs leftover contient ~14 collection dirs stale -> un simple
@@ -554,6 +588,12 @@ if ($dockerReady) {
 } else {
     FailExit -Code 7 -EventId 709 -Message "moteur Docker injoignable apres $([int]$dockerWaitWatch.Elapsed.TotalSeconds) s reelles et $dockerPasses fenetre(s) d attente ($(Get-DockerWaitState) ; UNC probe: $uncProbe ; SOCK probe linux: $sockNew | $sockOld). Mount Ubuntu OK mais qdrant ne peut pas demarrer sans Docker : AUCUN compose tente. La garde Verify-Qdrant-Mount relancera cette tache quand le moteur reviendra."
 }
+
+# --- Phase 4b, rejeu (D3 -- panne du 12/12/2026) : Docker est reellement pret ; on rejoue UNE fois la
+# reparation de l alias dans PID-1 : le compose (et le proxy qu il spawn) doit trouver l alias dans
+# l instance COURANTE de la distro, pas dans celle qui l a reparee avant un remplacement d instance
+# (12/12 : repare 08:53:08, instance remplacee 08:53:47, Docker pret 08:54:26). Idempotente.
+Repair-Pid1Alias -Replay
 
 # Le meme alias doit exister DANS le namespace de montage du proxy Docker Desktop.
 # Mesure 03/11/2026 : le bind /srv-qdrant-e existe dans PID-1 (sentinel 285) mais

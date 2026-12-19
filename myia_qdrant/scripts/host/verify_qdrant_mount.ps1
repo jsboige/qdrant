@@ -9,7 +9,8 @@
       3) Container's /qdrant/storage est sur le meme device (/dev/sd*) que celui label qdrant-e
     Si derive detectee -> log + sortie code != 0. Si tout OK -> log INFO + exit 0.
 
-    Avec -Remediate : sur drift (codes 1-4, 9), declenche la tache scheduled
+    Avec -Remediate : sur drift (codes 1-4), alias PID-1 absent (code 7) ou conteneur a terre / en
+    boucle (code 9), declenche la tache scheduled
     Mount-Qdrant-VHDX (qui a RunLevel=Highest) via schtasks. Pas d'UAC popup :
     la tache cible est deja configuree avec privileges admin.
     Cooldown 15 min entre tentatives pour eviter les boucles si la remediation echoue.
@@ -56,6 +57,9 @@
             serie ; une ligne ESCALADE quand la serie atteint ProbeErrorEscalateAfter
       6   = PAUSE declaree : une sauvegarde WSL est en cours (marqueur $BackupMarkerPath).
             AUCUNE sonde wsl.exe/docker, AUCUNE remediation. Ce n'est ni un OK ni une derive.
+      7   = alias /srv/qdrant-e ne resout pas le sentinel 285 dans PID-1 (absent ou store mauvais ;
+            preuve negative lue dans PID-1) => le prochain compose up binderait le rootfs
+                                                                 (REMEDIATE-ELIGIBLE, D3 12/12)
       9   = conteneur absent, arrete ou EN BOUCLE DE REDDEMARRAGE (preuve Docker ;
             status CONTAINER_RESTARTING depuis le 12/12)           (REMEDIATE-ELIGIBLE)
       124 = self-timeout : un appel wsl/docker a hang > SelfTimeoutSeconds (force-exit)
@@ -71,6 +75,18 @@
     porte l'ESCALADE a ProbeErrorEscalateAfter (la remediation n'a pas suffi). Une sonde wsl.exe
     sourde + boucle = meme remediation (preuve Docker seule, comme absent/arrete). Un moteur Docker
     injoignable reste un etat INCONNU (code 5) : une sonde sourde n'est jamais une panne.
+
+    Update 2026-12-19 (D3 -- meme panne) : la garde ne sondait pas l'alias /srv/qdrant-e. Le 12/12
+    l'alias a ete absent de PID-1 de 08:53:47 a 09:45:20 (instance de la distro remplacee 33 s apres
+    sa reparation) sans qu'aucun code ne le voie : le conteneur restait healthy via le namespace du
+    proxy. Check 5 lit, en UN appel wsl.exe (marqueur PROBE_RAN), DANS PID-1 (nsenter -t 1 -m) : le
+    sentinel 285 a travers l'alias (ALIAS_SRV) ET le meme sentinel sur /mnt/qdrant-e (ALIAS_MNT,
+    controle). Une lecture en echec rend "=MISSING" (signature mesuree de l'alias absent :
+    ALIAS_MNT=285, ALIAS_SRV=MISSING). ALIAS_SRV lu != 285 => status ALIAS_PID1_ABSENT, code 7,
+    remediation par le canal EXISTANT (TryRemediate : Mount-Qdrant-VHDX rebinde l'alias en Phase
+    4b, idempotent) ; la serie probe_error_streak compte les observations consecutives et porte
+    l'ESCALADE a ProbeErrorEscalateAfter (evenement 907). Sonde sourde, ligne absente de la sortie,
+    controle ALIAS_MNT != 285 => NON MESURE : ProbeUnknown, aucune remediation sur une sonde muette.
 
     Update 2026-11-30 (roo-extensions #2450 point 1 -- pause pendant la sauvegarde WSL) :
     Backup-Ubuntu-WSL (tache mensuelle, RunLevel Limited) fait `wsl --shutdown` puis
@@ -206,11 +222,14 @@ function TryRemediate {
     # Update 2026-05-28 : code 9 ajoute (2 container REMOVED en 8h apres hard crashes Windows,
     # Mount-Qdrant-VHDX a fail au compose up sur "ubuntu.sock not found" -> container reste a
     # l'etat REMOVED -> watchdog WARN sans agir jusqu'a intervention humaine).
+    # Update 2026-12-19 (D3) : code 7 ajoute = alias /srv/qdrant-e absent de PID-1 (mauvais store
+    # au prochain compose up). Meme remede idempotent : la Phase 4b de Mount-Qdrant-VHDX rebinde
+    # l'alias dans PID-1 (elle le rejoue aussi juste avant le compose).
     # Mount-Qdrant-VHDX est idempotent : Phase 1-5 skip si mount OK, Phase 6 = compose up (re-cree
     # le container manquant). Le compose-up retry (defense-in-depth) couvre la fenetre etroite
     # ou la socket bind-mount est mid-init.
-    if ($ExitCode -lt 1 -or ($ExitCode -gt 4 -and $ExitCode -ne 9)) {
-        Log "Exit=$ExitCode hors range remediate (1-4, 9), skip"
+    if ($ExitCode -lt 1 -or ($ExitCode -gt 4 -and $ExitCode -ne 7 -and $ExitCode -ne 9)) {
+        Log "Exit=$ExitCode hors range remediate (1-4, 7, 9), skip"
         return
     }
     # Cooldown : ne pas redeclencher Mount-Qdrant-VHDX dans les N minutes
@@ -218,7 +237,11 @@ function TryRemediate {
     if (Test-Path $cooldownFile) {
         try {
             $cd = Get-Content $cooldownFile -Raw | ConvertFrom-Json
-            $last = [DateTime]::Parse($cd.last_attempt)
+            # PS 7 : ConvertFrom-Json rend deja un [DateTime] ; [DateTime]::Parse(DateTime) le convertit
+            # en chaine de la culture courante (fr-FR : "12/19/2026 ...") et LEVE -> cooldown ignore,
+            # remediation re-declenchee. PS 5.1 : chaine ISO -> Parse. Les deux lisent le meme fichier.
+            $lastRaw = $cd.last_attempt
+            if ($lastRaw -is [DateTime]) { $last = $lastRaw } else { $last = [DateTime]::Parse([string]$lastRaw) }
             $elapsed = ($now - $last).TotalMinutes
             if ($elapsed -lt $CooldownMinutes) {
                 $remaining = [Math]::Round($CooldownMinutes - $elapsed, 1)
@@ -418,6 +441,32 @@ function Test-ContainerRestarting {
     exit 9
 }
 
+function Test-Pid1AliasAbsent {
+    # D3 (panne du 12/12/2026) : l'alias /srv/qdrant-e ne resout pas le sentinel 285 dans PID-1
+    # (absent, ou store mauvais) -- PREUVE NEGATIVE lue par le moteur Linux dans PID-1, pas une
+    # sonde sourde. Le 12/12 : alias absent de PID-1 de 08:53:47 a 09:45:20 sans que la garde le
+    # voie (le conteneur restait healthy via le namespace du proxy). Remede = Mount-Qdrant-VHDX
+    # (sa Phase 4b rebinde l'alias dans PID-1, idempotente), par le canal EXISTANT de TryRemediate.
+    # La serie probe_error_streak compte les observations CONSECUTIVES et porte l'ESCALADE a
+    # ProbeErrorEscalateAfter : la remediation n'a pas suffi.
+    param([string]$Raw)
+    $streak = $prevStreak + 1
+    $rawOne = (([string]$Raw) -replace "\0", "" -replace "[\r\n]+", " | ")
+    if ($rawOne.Length -gt 160) { $rawOne = $rawOne.Substring(0, 160) + "..." }
+    $line = "ALIAS_PID1_ABSENT ($streak/$ProbeErrorEscalateAfter): /srv/qdrant-e ne resout pas le sentinel $sentinelSize dans PID-1 (ALIAS_SRV='$aliasSrv' ALIAS_MNT='$aliasMnt') -- preuve negative, remediation"
+    $details = @{ device = $ubuntuDev; label = $labelStr; collections_seen = $collCount; docker = $docker.state; alias_mnt = $aliasMnt; alias_srv = $aliasSrv; raw = $rawOne; probe_error_streak = $streak }
+    if ($streak -eq $ProbeErrorEscalateAfter) {
+        Log "$line -- ESCALADE : $streak sondes consecutives avec alias PID-1 absent, la remediation n'a pas suffi" "ERROR"
+        NotifyEvent -EventId 907 -Type "ERROR" -Message "QdrantWatchdog : alias /srv/qdrant-e absent de PID-1 sur $streak sondes consecutives (sentinel lu '$aliasSrv' au lieu de $sentinelSize), la remediation n'a pas suffi. Voir C:\ProgramData\maint-scripts\logs\verify-qdrant-mount.log"
+    } else {
+        Log $line "ERROR"
+        NotifyEvent -EventId 907 -Type "WARNING" -Message "Alias /srv/qdrant-e absent de PID-1 (sentinel lu '$aliasSrv' au lieu de $sentinelSize ; ALIAS_MNT='$aliasMnt'). Le prochain compose up binderait le rootfs : tache Mount-Qdrant-VHDX declenchee."
+    }
+    WriteState -ExitCode 7 -Status "ALIAS_PID1_ABSENT" -Data $details
+    TryRemediate -ExitCode 7 -Status "ALIAS_PID1_ABSENT"
+    exit 7
+}
+
 function Get-BackupWindow {
     # Sauvegarde WSL en cours ? (roo-extensions #2450 point 1). Lecture seule, aucun appel
     # wsl.exe ni docker. Rend @{ active ; reason ; ageMin ; stamp }.
@@ -525,6 +574,32 @@ if ($containerDev -ne $ubuntuDev) {
     exit 4
 }
 
-Log "OK: $MountPoint=$ubuntuDev label=$labelStr container=$Container collections=$collCount"
-WriteState -ExitCode 0 -Status "OK" -Data @{ device = $ubuntuDev; label = $labelStr; collections_seen = $collCount; container = $Container }
+# --- Check 5 (D3, panne du 12/12/2026) : l'alias /srv/qdrant-e resout-il le sentinel dans PID-1 ? ---
+# Le compose (overlay pathfix) bind via \\wsl.localhost\Ubuntu\srv\qdrant-e\... : l'alias vit dans
+# l'instance de la distro. Le 12/12 : repare a 08:53:08, instance remplacee 33 s plus tard, alias
+# absent de PID-1 jusqu'a 09:45:20 -- et la garde ne le sondait pas (un conteneur healthy + montage
+# sain sortaient en OK). UN seul appel wsl.exe (marqueur PROBE_RAN), tout dans nsenter -t 1 -m :
+# le sujet est ALIAS_SRV (le sentinel lu a travers l'alias DANS PID-1), le controle est ALIAS_MNT
+# (le meme sentinel sur $MountPoint dans PID-1, qui doit valoir 285 lui aussi). Une lecture en
+# echec rend la ligne explicite "=MISSING" (|| echo) : l'alias absent du 12/12 a EXACTEMENT cette
+# signature (ALIAS_MNT=285, ALIAS_SRV=MISSING) -- une ligne absente de la sortie, elle, reste NON
+# MESUREE. ProbeUnknown (jamais de remediation sur une sonde muette) pour : sonde sourde, lignes
+# absentes, controle != 285, ou ALIAS_SRV lu sans ALIAS_MNT lu.
+$sentinelSize = "285"
+$sentMnt = "$MountPoint/qdrant_data/storage/.qdrant_vhdx_sentinel"
+$sentSrv = "/srv/qdrant-e/qdrant_data/storage/.qdrant_vhdx_sentinel"
+$aliasOut = & wsl.exe --cd / -d $Distro -u root -- bash -c "echo PROBE_RAN; nsenter -t 1 -m -- stat -c 'ALIAS_MNT=%s' $sentMnt 2>/dev/null || echo ALIAS_MNT=MISSING; nsenter -t 1 -m -- stat -c 'ALIAS_SRV=%s' $sentSrv 2>/dev/null || echo ALIAS_SRV=MISSING" 2>&1
+$aliasText = $aliasOut | Out-String
+if ($aliasText -notmatch '(?m)^PROBE_RAN\s*$') { ProbeUnknown -Probe "alias" -What "wsl.exe n'a pas execute la commande Linux" -Raw $aliasText.Trim() }
+$aliasMnt = ""; $aliasSrv = ""
+foreach ($l in ($aliasText -split "`r?`n")) {
+    if ($l -match '^ALIAS_MNT=(.*)$') { $aliasMnt = $matches[1].Trim() }
+    if ($l -match '^ALIAS_SRV=(.*)$') { $aliasSrv = $matches[1].Trim() }
+}
+if (-not $aliasMnt -or -not $aliasSrv) { ProbeUnknown -Probe "alias" -What "reponse Linux sans lignes ALIAS_MNT/ALIAS_SRV" -Raw $aliasText.Trim() }
+if ($aliasMnt -ne $sentinelSize) { ProbeUnknown -Probe "alias" -What "controle ALIAS_MNT='$aliasMnt' != $sentinelSize (montage $MountPoint illisible dans PID-1)" -Raw $aliasText.Trim() }
+if ($aliasSrv -ne $sentinelSize) { Test-Pid1AliasAbsent -Raw $aliasText.Trim() }
+
+Log "OK: $MountPoint=$ubuntuDev label=$labelStr container=$Container collections=$collCount alias-pid1=$aliasSrv"
+WriteState -ExitCode 0 -Status "OK" -Data @{ device = $ubuntuDev; label = $labelStr; collections_seen = $collCount; container = $Container; alias_pid1 = $aliasSrv }
 exit 0

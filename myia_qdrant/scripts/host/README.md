@@ -24,6 +24,7 @@ wedge the 2-min chain.
 
 Exit codes: `0` OK · `1` unmounted · `2` wrong label · `3` low collections · `4` device mismatch ·
 `5` unknown state (never a remediation, whatever the streak) · `6` paused during a WSL backup ·
+`7` alias `/srv/qdrant-e` does not resolve the 285-byte sentinel in PID-1 (`ALIAS_PID1_ABSENT`) ·
 `9` container absent, stopped **or restart-looping** with mount OK · `124` self-timeout.
 
 > **Restart loop = positive proof (2026-12-19, outage of 12/12):** a container whose
@@ -33,6 +34,12 @@ Exit codes: `0` OK · `1` unmounted · `2` wrong label · `3` low collections ·
 > probe; `probe_error_streak` counts the consecutive loop observations and carries the `ESCALADE`
 > line (and a Windows event 906) at `ProbeErrorEscalateAfter`. A **deaf** `wsl.exe` probe is still
 > never a failure: an unreachable Docker engine stays `unknown` (exit `5`).
+>
+> **PID-1 alias probe (2026-12-19, same outage):** Check 5 reads the 285-byte sentinel through
+> `/srv/qdrant-e` inside PID-1 (one `wsl.exe` call, `PROBE_RAN` marker), with `/mnt/qdrant-e` in
+> PID-1 as control. A read value != 285 exits `7` (`ALIAS_PID1_ABSENT`, remediated through the same
+> channel, escalated with event 907); a deaf probe, missing lines or a bad control stay "not
+> measured" (`ProbeUnknown`: exit `5` or `OK_DOCKER_PROOF`), never a gesture.
 
 ### `mount_qdrant_vhdx.ps1` — the mounter (elevated, idempotent)
 Mounts `E:\wsl-data\qdrant.vhdx` (label **`qdrant-e`**) into **PID-1's mount namespace** (Docker

@@ -148,7 +148,8 @@ nsenter() {
 }
 
 # --- 3) tests unitaires du code PS reel ---
-$startMark = '$aliasVerdict = ""'
+# D3 (12/12) : le bloc est devenu la fonction Repair-Pid1Alias (appelee en Phase 4b, rejouee en Phase 6).
+$startMark = 'function Repair-Pid1Alias {'
 $endMark = '# --- Phase 5:'
 $s = $text.IndexOf($startMark); $e = $text.IndexOf($endMark)
 if ($s -lt 0 -or $e -lt 0) { Write-Host "[3] marqueurs de bloc INTROUVABLES"; exit 1 }
@@ -190,6 +191,32 @@ foreach ($c in $cases) {
     $ok = ($script:Calls -eq $c.ExpCalls) -and $last.StartsWith("[$($c.ExpLvl)]") -and ($last -like "*$($c.ExpTxt)*") -and ($script:AliasKo -eq $c.ExpKo) -and ($script:AliasVerified -eq $c.ExpVrf)
     Write-Host ("[3] cas {0,-7} appels={1} ko={2} verified={3} -> {4}" -f $c.Mode, $script:Calls, $script:AliasKo, $script:AliasVerified, $last)
     if (-not $ok) { Write-Host "    FAIL (attendu appels=$($c.ExpCalls), [$($c.ExpLvl)] *$($c.ExpTxt)*, ko=$($c.ExpKo), verified=$($c.ExpVrf))"; $fail++ }
+}
+# --- 3b) rejeu (D3, panne du 12/12/2026) : Repair-Pid1Alias -Replay, code REEL -- wsl.exe factice ---
+# La Phase 6 rejoue la reparation quand Docker est pret. Un rejeu SOURD ne change RIEN (le verdict
+# de la Phase 4b est conserve, positif comme negatif) ; un rejeu OK efface une preuve negative
+# devenue perimee ; un rejeu KO en pose une (exit 11 par la Phase 6).
+$r3cases = @(
+    @{ Id = 'R1'; First = 'ko';    Replay = 'repare'; ExpKo = $false; ExpVrf = $true;  ExpCalls = 1; ExpLvl = 'OK';   ExpTxt = 'Rejeu Alias';  Note = 'preuve negative puis rejeu OK => KO efface, alias verifie' },
+    @{ Id = 'R2'; First = 'sourd'; Replay = 'sain';   ExpKo = $false; ExpVrf = $true;  ExpCalls = 1; ExpLvl = 'OK';   ExpTxt = 'Rejeu Alias';  Note = 'sonde sourde puis rejeu OK => verifie' },
+    @{ Id = 'R3'; First = 'ko';    Replay = 'sourd';  ExpKo = $true;  ExpVrf = $false; ExpCalls = 3; ExpLvl = 'WARN'; ExpTxt = 'conserve';    Note = 'preuve negative puis rejeu SOURD => KO conserve (sonde muette n efface rien)' },
+    @{ Id = 'R4'; First = 'sain';  Replay = 'ko';     ExpKo = $true;  ExpVrf = $false; ExpCalls = 3; ExpLvl = 'ERR';  ExpTxt = 'Rejeu Alias';  Note = 'verifie puis rejeu KO => KO pose, verifie remis a faux' },
+    @{ Id = 'R5'; First = 'sourd'; Replay = 'sourd';  ExpKo = $false; ExpVrf = $false; ExpCalls = 3; ExpLvl = 'WARN'; ExpTxt = 'conserve';    Note = 'sourd puis rejeu SOURD => toujours non mesure (ni ok ni ko)' }
+)
+foreach ($c in $r3cases) {
+    $script:Mode = $c.First; $script:Calls = 0; $script:Logs = @()
+    $script:AliasKo = $false; $script:AliasKoDetail = ""; $script:AliasVerified = $false
+    Invoke-Expression $block
+    $script:Mode = $c.Replay; $script:Calls = 0
+    Repair-Pid1Alias -Replay
+    $last = $script:Logs | Select-Object -Last 1
+    $ok = ($script:Calls -eq $c.ExpCalls) -and $last.StartsWith("[$($c.ExpLvl)]") -and ($last -like "*$($c.ExpTxt)*") -and ($script:AliasKo -eq $c.ExpKo) -and ($script:AliasVerified -eq $c.ExpVrf)
+    # le detail d'un KO efface est vide ; un KO garde le prefixe PID-1
+    if (-not $c.ExpKo -and $script:AliasKoDetail -ne "") { $ok = $false }
+    if ($c.ExpKo -and -not ($script:AliasKoDetail -like 'PID-1 :*')) { $ok = $false }
+    if ($c.Replay -eq 'ko' -and -not ($script:AliasKoDetail -like '*rejeu*')) { $ok = $false }
+    Write-Host ("[3b] cas {0,-3} {1,-5} -> rejeu {2,-6} appels={3} ko={4} verified={5} detail='{6}' -> {7} ({8})" -f $c.Id, $c.First, $c.Replay, $script:Calls, $script:AliasKo, $script:AliasVerified, $script:AliasKoDetail, $(if ($ok) { 'PASS' } else { 'FAIL' }), $c.Note)
+    if (-not $ok) { $fail++; $script:Logs | ForEach-Object { Write-Host "      $_" } }
 }
 # --- 4) Phase 4 : label illisible => AUCUN umount (code PS reel extrait) ---
 $p4s = $text.IndexOf('$mountInfo = & wsl.exe'); $p4e = $text.IndexOf('if ($needMount) {')
@@ -323,9 +350,19 @@ foreach ($c in $finCases) {
 # avec des fenetres de 0,3 s. Verifie : budget reel, reessai, moteur joignable => compose TENTE
 # (aucun exit 7), moteur injoignable => exit 7 portant l'etat des trois conditions.
 $p8s = $text.IndexOf('$dockerReady = $false')
-$p8e = $text.IndexOf('# Le meme alias doit exister DANS le namespace de montage du proxy Docker Desktop.')
+$p8e = $text.IndexOf('# --- Phase 4b, rejeu')
 if ($p8s -lt 0 -or $p8e -lt 0 -or $p8e -le $p8s) { Write-Host "[8] marqueurs de l attente Docker INTROUVABLES"; exit 1 }
 $p8 = $text.Substring($p8s, $p8e - $p8s)
+# [8b] D3 : ordre statique dans le fichier -- definition < attente Docker < rejeu unique < scan proxy.
+$posDef = $text.IndexOf('function Repair-Pid1Alias {')
+$posWait = $text.IndexOf('$dockerReady = $false')
+$posReplay = $text.IndexOf('Repair-Pid1Alias -Replay')
+$posScan = $text.IndexOf('$proxyAliasOut = & wsl.exe')
+$nReplay = ([regex]::Matches($text, 'Repair-Pid1Alias -Replay')).Count
+$nCall = ([regex]::Matches($text, '(?m)^Repair-Pid1Alias\s*$')).Count
+$orderOk = ($posDef -ge 0) -and ($posDef -lt $posWait) -and ($posWait -lt $posReplay) -and ($posReplay -lt $posScan) -and ($nReplay -eq 1) -and ($nCall -eq 1)
+Write-Host ("[8b] ordre statique : definition={0} attente={1} rejeu={2} scan-proxy={3} n_rejeu={4} n_appel={5} -> {6}" -f $posDef, $posWait, $posReplay, $posScan, $nReplay, $nCall, $(if ($orderOk) { 'PASS' } else { 'FAIL' }))
+if (-not $orderOk) { $fail++ }
 & {
     $Distro = 'Ubuntu'
     $DockerWaitSec = 0.3; $DockerRetrySec = 0.3      # fenetres reelles de 0,3 s au lieu de 180 s + 60 s
