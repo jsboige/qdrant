@@ -45,7 +45,7 @@ MSYS_NO_PATHCONV=1 wsl -u root -- nsenter -t 1 -m -- bash -c 'mountpoint -q /srv
 MSYS_NO_PATHCONV=1 wsl -u root -- bash /mnt/d/qdrant/myia_qdrant/scripts/monitoring/probe_srv_alias.sh
 ```
 
-Attendu : `proxy-alias-ok:pid=<pid> sentinel=285`. Un `proxy-alias-DEAD` ou `NO-PROXY-NS-FOUND` = alias mort dans le ns du proxy → le réparer **dans ce ns** (même bind, mais `nsenter -t <pid proxy> -m -- mount --bind /mnt/qdrant-e /srv/qdrant-e; mount --make-shared /srv/qdrant-e`). Le script de montage le fait désormais tout seul (PR #16) — `Mount-Qdrant-VHDX` suffit — mais la réparation à la main reste possible.
+Attendu : `proxy-alias-ok:pid=<pid> sentinel=285`. Un `proxy-alias-DEAD` ou `NO-PROXY-NS-FOUND` = alias mort dans le ns du proxy → le réparer **dans ce ns** (même bind, mais `nsenter -t <pid proxy> -m -- mount --bind /mnt/qdrant-e /srv/qdrant-e; mount --make-shared /srv/qdrant-e`). Le script de montage le fait désormais tout seul (PR #16) — `Mount-Qdrant-VHDX` suffit — mais la réparation à la main reste possible. Un `NOT-MEASURED-NEED-ROOT` (exit 3) = la sonde n'a **pas** tourné en root (`nsenter` refusé) : **rien n'est mesuré**, ce n'est ni un alias sain ni un alias mort — relancer avec `wsl -u root --` (D6, 19/12 : avant, hors root la sonde rendait un faux `proxy-alias-DEAD` + `NO-PROXY-NS-FOUND`).
 
 ⚠ Ne PAS essayer la variante inline à base de `for f in /proc/[0-9]*/comm` dans l'argument de `wsl.exe` : mesuré, elle renvoie une sortie VIDE (le parseur d'argv de Windows dégrade le script passé en `-c`). Passer par le script fichier ci-dessus — c'est la forme vérifiée.
 

@@ -147,6 +147,56 @@ nsenter() {
     Remove-Item Env:\SCEN -ErrorAction SilentlyContinue
 }
 
+# --- 2d) probe_srv_alias.sh (D6, panne du 12/12/2026) : hors root = NON MESURE, jamais DEAD ---
+# Le script REEL est execute par Git Bash (aucun wsl, aucun nsenter reel) :
+#   (a) tel quel, non root (uid MSYS != 0) => verdict distinct NOT-MEASURED-NEED-ROOT, exit 3,
+#       AUCUNE ligne proxy-alias-*/NO-PROXY-NS-FOUND (avant : faux "alias mort" sur alias sain) ;
+#   (b) racine /proc reecrite sur la fixture de [2c] + id() factice rendant 0 => les verdicts
+#       existants sont inchanges : ok / DEAD / NO-PROXY-NS-FOUND.
+$probeSh = (Resolve-Path (Join-Path $PSScriptRoot '..\monitoring\probe_srv_alias.sh')).Path
+$probeTxt = [IO.File]::ReadAllText($probeSh)
+if ($probeTxt -match "`r") { Write-Host "[2d] FAIL : probe_srv_alias.sh contient des CR (CRLF) -- la charge bash serait empoisonnee"; $fail++ }
+if (-not $bashExe -or -not $fx) {
+    Write-Host "[2d] SKIP : bash.exe ou fixture [2c] indisponible -- probe_srv_alias.sh NON MESURE"
+} else {
+    $probeU = $probeSh -replace '\\', '/'
+    $probeP = '/' + $probeU.Substring(0, 1).ToLower() + $probeU.Substring(2)
+    # (a) tel quel, non root
+    $outA = & $bashExe "$probeP" 2>&1 | Out-String
+    $rcA = $LASTEXITCODE
+    $okA = ($rcA -eq 3) -and ($outA -match 'NOT-MEASURED-NEED-ROOT') -and ($outA -notmatch 'proxy-alias-(ok|DEAD)|NO-PROXY-NS-FOUND')
+    Write-Host ("[2d] non-root : exit={0} sortie='{1}' -> {2}" -f $rcA, $outA.Trim(), $(if ($okA) { 'PASS' } else { 'FAIL' }))
+    if (-not $okA) { $fail++ }
+    # (b) logique root : la meme source, racine /proc sur la fixture, id() factice a 0
+    $h2 = @'
+id() { echo 0; }
+nsenter() {
+  case "$*" in
+    *stat*) case "$SCEN" in ok) echo 285 ;; dead) echo 7 ;; unk) return 1 ;; esac ;;
+    *) return 0 ;;
+  esac
+}
+'@
+    $probeFx = $probeTxt.Replace('/proc/', "$fxP/proc/")
+    $probeFxSh = Join-Path $fx 'probe_srv_fx.sh'
+    [System.IO.File]::WriteAllText($probeFxSh, ($h2 + "`n" + $probeFx + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+    $p2cases = @(
+        @{ S = 'ok';   Comms = 'proxy'; Exp = 'proxy-alias-ok:pid=';                 No = 'DEAD|NO-PROXY-NS-FOUND'; Note = 'alias sain dans le ns proxy => proxy-alias-ok x4, sentinel=285' },
+        @{ S = 'dead'; Comms = 'proxy'; Exp = "proxy-alias-DEAD:pid=.*sentinel='7'"; No = 'proxy-alias-ok:';        Note = 'sentinel lu 7 != 285 => proxy-alias-DEAD (verdict inchange)' },
+        @{ S = 'ok';   Comms = 'aucun'; Exp = 'NO-PROXY-NS-FOUND';                   No = 'proxy-alias-(ok|DEAD)';  Note = 'aucun processus docker-desktop => NO-PROXY-NS-FOUND (verdict inchange)' }
+    )
+    foreach ($c in $p2cases) {
+        Set-Comms $c.Comms
+        $env:SCEN = $c.S
+        $out2 = (& $bashExe "$fxP/probe_srv_fx.sh" 2>&1 | Out-String)
+        $ok2 = ($out2 -match $c.Exp) -and ($out2 -notmatch $c.No) -and ($out2 -notmatch 'NOT-MEASURED-NEED-ROOT')
+        if ($c.Exp -eq 'proxy-alias-ok:pid=') { $ok2 = $ok2 -and (@(($out2 -split "`r?`n") | Where-Object { $_ -match '^proxy-alias-ok:pid=\S+ sentinel=285$' }).Count -eq 4) }
+        Write-Host ("[2d] root {0,-5} comms={1,-5} -> {2} ({3})" -f $c.S, $c.Comms, $(if ($ok2) { 'PASS' } else { 'FAIL' }), $c.Note)
+        if (-not $ok2) { $fail++; ($out2 -split "`r?`n") | ForEach-Object { Write-Host "      $_" } }
+    }
+    Remove-Item Env:\SCEN -ErrorAction SilentlyContinue
+}
+
 # --- 3) tests unitaires du code PS reel ---
 # D3 (12/12) : le bloc est devenu la fonction Repair-Pid1Alias (appelee en Phase 4b, rejouee en Phase 6).
 $startMark = 'function Repair-Pid1Alias {'
