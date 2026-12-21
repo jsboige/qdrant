@@ -22,6 +22,10 @@
           takes ~9 h — the chunks ride the resumable session URI but the FINAL server-side listing
           used the start token -> 401 (rc=3) on 9 consecutive nights. The token is refreshed before
           that listing; the negative control reproduces the refusal.
+      T8  WAIT AFTER A CLIENT TIMEOUT (2026-12-21): the 01:17Z run died at 28 800 s (FATAL) while the
+          engine was still writing the archive. On a client timeout the run now polls the listing
+          until the artifact of THAT call is finalised, within -CreateWaitSec and the run budget; an
+          HTTP answer, another error or an exhausted wait still end FATAL.
     Extraction = text between two unique WHOLE lines of the script, so a refactor that moves or
     re-indents a block fails loudly here instead of silently testing stale code.
 
@@ -389,6 +393,122 @@ $r = Send-Chunk ([byte[]](1, 2, 3)) 3 'bytes 0-2/3'
 Assert ($r.Status -eq 308) "c) a 308 still reports its status (got $($r.Status))"
 Assert ($null -ne $r.Resp) 'c) the response object is handed to the caller (Range is read from it)'
 Assert ($null -eq $r.Error) 'c) no error on the nominal path'
+
+Write-Host 'T8  WAIT AFTER A CLIENT TIMEOUT (qdrant_snapshot_backup.ps1 : the 21/12 run died at 28 800 s while the engine was still busy)'
+# Measured 2026-12-21: the 01:17Z run gave up at 09:17:10Z ("The request was canceled due to the
+# configured HttpClient.Timeout of 28800 seconds elapsing.", FATAL) while the engine kept writing
+# the archive (last write 12:01:32Z) and then checksummed it. GET .../snapshots lists FINALIZED
+# snapshots only, so the artifact stayed invisible and the fan-out waited for a manual relaunch.
+# The function below is the REAL code; clock, sleep and listing are fake.
+$t8 = Get-Block 'function Wait-SnapshotAfterClientTimeout {' '# Destinations: list of @{ Name; Root } where Root/<date>/ holds the .snapshot files.'
+Assert ($t8 -match '(?s)function Wait-SnapshotAfterClientTimeout \{.*return \$null\s*\}\s*$') 'a) T8 function extracted whole'
+Assert (@($lines | Where-Object { $_ -match 'Wait-SnapshotAfterClientTimeout -ErrorRecord \$_ -PostErr \$postErr -BeforeNames \$beforeNames' }).Count -eq 1) 'a) the FATAL branch of the POST calls the wait'
+Assert (@($lines | Where-Object { $_ -match 'FATAL: snapshot creation failed: \$postErr' }).Count -eq 1) 'a) ONE FATAL line on the POST, after the wait'
+Assert (@($lines | Where-Object { $_ -match '^\$runStartUtc = ' }).Count -eq 1) 'a) the run start is stamped once'
+foreach ($p in @('[int]$CreateWaitSec  = 21600,', '[int]$CreatePollSec  = 300,', '[int]$RunBudgetSec   = 50400,')) {
+    Assert (@($lines | Where-Object { $_.Trim() -ceq $p }).Count -eq 1) "a) parameter declared once: $p"
+}
+. ([scriptblock]::Create($t8))
+# Fakes: a clock that only the fake sleep advances, and a listing that answers from a queue.
+$script:runStart  = [datetime]::SpecifyKind([datetime]'2026-12-21T01:17:01', 'Utc')   # schtask trigger
+$script:postStart = [datetime]::SpecifyKind([datetime]'2026-12-21T01:17:04', 'Utc')   # POST sent
+$script:gaveUp    = [datetime]::SpecifyKind([datetime]'2026-12-21T09:17:10', 'Utc')   # measured client timeout
+$old = 'c-1-2026-12-20-01-17-01-0.snapshot'
+$new = 'c-1-2026-12-21-01-17-09-5.snapshot'                                        # the artifact of the call (build time 01:17:09Z)
+$SIZE = [int64]365347535360                                                       # the 21/12 archive, bytes
+$emptyListing = @{ result = @() }
+$fullListing  = @{ result = @([pscustomobject]@{ name = $new; creation_time = $null; size = $SIZE }) }
+function Get-Date { return $script:now }
+function Start-Sleep { param($Seconds) $script:sleeps += [int]$Seconds; $script:now = $script:now.AddSeconds([int]$Seconds) }
+function Invoke-RestMethod {
+    param($Uri, $Headers, $Method, $TimeoutSec)
+    if ("$Method" -ne 'Get') { throw "unexpected $Method $Uri (fake)" }
+    $script:polls++
+    $item = $script:lastListing
+    if ($script:queue.Count -gt 0) { $item = $script:queue[0]; $script:queue = @($script:queue | Select-Object -Skip 1) }
+    if ($item -is [Exception]) { throw $item }
+    return $item
+}
+function Reset-Wait { param([datetime]$Now = $script:gaveUp) $script:now = $Now; $script:sleeps = @(); $script:polls = 0; $script:queue = @(); $script:lastListing = $emptyListing; $script:log = @() }
+function New-Err([Exception]$Exception) { return [System.Management.Automation.ErrorRecord]::new($Exception, 'irrelevant', [System.Management.Automation.ErrorCategory]::OperationTimeout, $null) }
+$errP7  = New-Err ([System.Threading.Tasks.TaskCanceledException]::new('The request was canceled due to the configured HttpClient.Timeout of 28800 seconds elapsing.'))
+$errP51 = New-Err ([System.Net.WebException]::new("L'operation a expire.", [System.Net.WebExceptionStatus]::Timeout))
+# The PowerShell 7 shape on an HTTP answer: an exception carrying the response (HttpResponseMessage).
+class FakeHttpAnswer : System.Exception { [object]$Response }
+$exHttp = [FakeHttpAnswer]::new(); $exHttp.Response = [pscustomobject]@{ StatusCode = 500 }
+$errHttp = New-Err $exHttp
+function Invoke-Wait {
+    param($Err, [string]$Msg, [object[]]$Before = @($old), [int]$WaitSec = 21600, [int]$PollSec = 300, [int]$BudgetSec = 50400, [datetime]$Start = $script:postStart)
+    return Wait-SnapshotAfterClientTimeout -ErrorRecord $Err -PostErr $Msg -BeforeNames $Before -PostStartedUtc $Start -RunStartUtc $script:runStart -QdrantUrl 'http://x' -Headers @{ 'api-key' = 'fake' } -Collection 'c' -CreateTimeoutSec 28800 -CreateWaitSec $WaitSec -CreatePollSec $PollSec -RunBudgetSec $BudgetSec
+}
+$msg = 'The request was canceled due to the configured HttpClient.Timeout of 28800 seconds elapsing.'
+
+# b) the 21/12 timeline: nothing listed twice, the artifact at the 3rd poll -> it is used.
+Reset-Wait; $script:queue = @($emptyListing, $emptyListing); $script:lastListing = $fullListing
+$r = Invoke-Wait $errP7 $msg
+Assert (($null -ne $r) -and ($r.result.name -eq $new) -and ([int64]$r.result.size -eq $SIZE)) "b) the artifact listed after the timeout is handed over (got '$($r.result.name)')"
+Assert (($script:sleeps -join ',') -eq '300,300,300') "b) three polls, 300 s apart (got '$($script:sleeps -join ',')')"
+Assert (@($script:log | Where-Object { $_ -match '^\[WARN\] POST create snapshot: client gave up after 28806 s' }).Count -eq 1) 'b) the timeout and the wait are announced'
+Assert (@($script:log | Where-Object { $_ -match 'for up to 21591 s' }).Count -eq 1) 'b) the wait is capped by the run budget (14 h - the 8 h already spent), not by -CreateWaitSec'
+Assert (@($script:log | Where-Object { $_ -match '^\[INFO\] snapshot not listed yet' }).Count -eq 2) 'b) each empty poll is logged'
+Assert (@($script:log | Where-Object { $_ -match 'BUT the server finished the snapshot' }).Count -eq 1) 'b) the recovery is logged once'
+
+# c) nothing listed within -CreateWaitSec -> $null (the caller keeps FATAL, REUSE follows).
+Reset-Wait
+$r = Invoke-Wait $errP7 $msg -WaitSec 900
+Assert ($null -eq $r) 'c) nothing listed in time -> $null'
+Assert ((($script:sleeps | Measure-Object -Sum).Sum) -eq 900 -and $script:polls -eq 3) "c) waited exactly the budget: 900 s, 3 polls (got $(($script:sleeps | Measure-Object -Sum).Sum) s, $($script:polls) polls)"
+Assert (@($script:log | Where-Object { $_ -match 'still not listed after 900 s' }).Count -eq 1) 'c) the give-up is logged'
+
+# d) the server ANSWERED (500) and stored nothing: the build is over -> no wait.
+Reset-Wait
+$r = Invoke-Wait $errHttp 'Le code d etat de la reponse n a pas abouti : 500 (Internal Server Error).'
+Assert (($null -eq $r) -and $script:sleeps.Count -eq 0 -and $script:polls -eq 0 -and $script:log.Count -eq 0) 'd) an HTTP status -> $null at once, no poll'
+
+# e) not a timeout (the connection dropped early): old behaviour, no wait.
+Reset-Wait -Now $script:postStart.AddSeconds(120)
+$r = Invoke-Wait $errP7 'Underlying connection closed'
+Assert (($null -eq $r) -and $script:sleeps.Count -eq 0) 'e) an early transport error -> $null at once'
+
+# f) the clock reached -CreateTimeoutSec with an unrecognized message -> still a timeout.
+Reset-Wait
+$r = Invoke-Wait $errP7 'boom' -WaitSec 600 -PollSec 60
+Assert (($null -eq $r) -and $script:polls -eq 10) "f) elapsed >= CreateTimeoutSec -> wait path (polls=$($script:polls))"
+
+# g) French .NET wording (Windows PowerShell 5.1 on a French host), clock far from the timeout.
+Reset-Wait -Now $script:postStart.AddSeconds(5); $script:lastListing = $fullListing
+$r = Invoke-Wait $errP51 "L'operation a expire."
+Assert (($null -ne $r) -and ($r.result.name -eq $new) -and $script:sleeps.Count -eq 1) 'g) the localized timeout is recognised by its message'
+
+# h) an artifact that ALREADY existed before the call is never credited to it.
+Reset-Wait; $script:lastListing = $fullListing
+$r = Invoke-Wait $errP7 $msg -Before @($old, $new) -WaitSec 600
+Assert (($null -eq $r) -and $script:polls -eq 2) 'h) a pre-existing snapshot is not credited'
+
+# i) a snapshot built BEFORE the call started is not credited either.
+Reset-Wait; $script:lastListing = @{ result = @([pscustomobject]@{ name = 'c-1-2026-12-21-01-16-59-5.snapshot'; creation_time = $null; size = $SIZE }) }
+$r = Invoke-Wait $errP7 $msg -WaitSec 600
+Assert (($null -eq $r) -and $script:polls -eq 2) 'i) a build time before the POST is not credited'
+
+# j) no snapshot at all before the call (the usual nightly case: yesterday's is gone) -> binds and credits.
+Reset-Wait; $script:lastListing = $fullListing
+$r = Invoke-Wait $errP7 $msg -Before @()
+Assert (($null -ne $r) -and ($r.result.name -eq $new)) 'j) an empty before-list binds and the artifact is credited'
+
+# k) the run has no budget left (14 h old) -> no wait, even on a timeout.
+Reset-Wait -Now ([datetime]::SpecifyKind([datetime]'2026-12-21T15:17:10', 'Utc'))
+$r = Invoke-Wait $errP7 $msg
+Assert (($null -eq $r) -and $script:sleeps.Count -eq 0 -and (@($script:log | Where-Object { $_ -match 'no budget left to wait' }).Count -eq 1)) 'k) a 14 h old run does not wait'
+
+# l) -CreateWaitSec 0 disables the wait (the old behaviour).
+Reset-Wait
+$r = Invoke-Wait $errP7 $msg -WaitSec 0
+Assert (($null -eq $r) -and $script:sleeps.Count -eq 0 -and $script:log.Count -eq 0) 'l) -CreateWaitSec 0 -> FATAL at once'
+
+# m) a listing call that fails (engine busy) is tolerated: the next poll finds the artifact.
+Reset-Wait; $script:queue = @(([System.Net.WebException]::new('busy', [System.Net.WebExceptionStatus]::Timeout))); $script:lastListing = $fullListing
+$r = Invoke-Wait $errP7 $msg
+Assert (($null -ne $r) -and ($r.result.name -eq $new) -and $script:sleeps.Count -eq 2) 'm) a failed listing poll does not end the wait'
 
 Write-Host ("{0} checks, {1} failure(s) under PowerShell {2}" -f $script:checks, $script:failures, $PSVersionTable.PSVersion)
 if ($script:failures -gt 0) { exit 1 }
