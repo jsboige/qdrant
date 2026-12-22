@@ -89,20 +89,29 @@ VERIFIÉ : **64 lignes d'accès portent une durée négative** (`… "qdrant-js/
 minute) ; 29 sur la collection cible. **Cinq archives du 19 → 22/12 (≈ 1,9 M de lignes) n'en contiennent aucune.**
 
 **Cause : l'horloge murale de la VM recule** (RAPPORTÉ par Maintenance, `jsboige/Maintenance#657` : le service de
-calage de WSL et `systemd-timesyncd` corrigent la même horloge en sens contraire, sauts dès 0,4 s d'écart). VERIFIÉ de
-mon côté par un instrument qui ne lit que le journal : dans un parcours page par page d'une collection `ws-*`, le
-client demande la page suivante dès la précédente revenue ; l'écart entre le **début** d'une page (fin − durée, durée
-sur horloge monotone) et la **fin** de la précédente (horodatage mural) vaut donc quelques ms. Sur 18 585 écarts :
-médiane **+7,6 ms**, **22 écarts négatifs** de −0,32 à −1,12 s, intervalle **30 à 31 s**, du 13:34:57Z au 15:15:34Z ;
-**0 écart négatif sur 10 479 après le dernier**. Cadence et amplitudes du même ordre que les sauts rapportés (≈ 32 s,
-1,33 à 1,67 s) ; aucun saut mesuré dans l'épisode de 17:37Z.
+calage de WSL et `systemd-timesyncd` corrigent la même horloge en sens contraire, sauts dès 0,4 s d'écart).
+**La durée imprimée est murale elle aussi — vérifié dans le code du serveur, pas supposé :** au tag `v1.20.2`,
+Qdrant monte `Logger::default()` (`src/actix/mod.rs:127`), dont le format se termine par `%T` (« Time taken »,
+actix-web `middleware/logger.rs:44,494`), et `%T` est rendu par
+`let rt = OffsetDateTime::now_utc() - entry_time;` (`:625-627`, actix-web **4.19.0** = version épinglée par
+`Cargo.lock` au tag ; sources lues depuis `static.crates.io`). L'horodatage de ligne est lui aussi mural
+(`src/tracing/mod.rs:137` : `chrono::Utc::now()`). Deux lectures de la même horloge ⇒ une durée négative quand
+l'horloge recule **pendant** la requête.
+
+**Mesure indépendante, qui ne lit que le journal** : si la durée est juste, `fin − durée` retrouve l'heure murale
+d'entrée ; dans un parcours `ws-*`, le client redemande la page suivante dès la précédente revenue. L'écart
+`début(page n+1) − fin(page n)` vaut donc quelques ms, et un écart négatif date un saut **entre** deux pages. Sur
+18 611 écarts : médiane **+7,6 ms**, **24 écarts négatifs de −0,31 à −1,03 s** (un 25e, −7,81 s, est une erreur de
+tri liée à une durée négative de la page précédente), cadence **30-31 s**, du 13:34:56Z au 15:15:33Z ; **0 écart
+négatif sur 10 481 après le dernier**. Cadence et amplitudes du même ordre que les sauts rapportés (≈ 32 s, 1,33 à
+1,67 s) ; aucun saut mesuré dans l'épisode de 17:37Z.
 
 **Conséquences pour la lecture.** Sur 13:27 → 15:52Z, les durées négatives sont inexploitables **et une durée positive
-peut être fausse de la taille d'un saut** (l'épisode de 15:16Z garde son ordre, à ≈ 2 s près). Hors cette plage,
-l'instrument ne voit rien ; Maintenance rapporte de nouveaux sauts plus petits à 18:31:03, 18:31:04, 19:01:43 et
-19:03:53Z : **la règle tient jusqu'à l'application du correctif, et après.** Correctif proposé par Maintenance
-(arrêt de `systemd-timesyncd`, sans coupure, réversible) = **sous arbitrage user**, la VM étant partagée ; rien à
-faire de la lane.
+peut être fausse de la taille d'un saut** (l'épisode de 15:16Z garde son ordre, à ≈ 2 s près) — parce qu'elle est
+murale. Hors cette plage, l'instrument ne voit rien ; Maintenance rapporte de nouveaux sauts plus petits à 18:31:03,
+18:31:04, 19:01:43 et 19:03:53Z : **la règle tient jusqu'à l'application du correctif, et après.** Correctif proposé
+par Maintenance (arrêt de `systemd-timesyncd`, sans coupure, réversible) = **sous arbitrage user**, la VM étant
+partagée ; rien à faire de la lane.
 
 **Instruments :** ceux dont l'expression régulière finit par `([\d.]+)` ignorent ces lignes sans le dire —
 `read_episodes.py`, `write_concurrency.py`, `clean_window.py`, `query_idle_gap.py`, `swap_sign_test.py`,
@@ -129,6 +138,9 @@ docker logs qdrant_production 2>&1 | python myia_qdrant/scripts/diagnostics/scro
 
 # la fenêtre de l'épisode, requête par requête
 docker logs qdrant_production 2>&1 | python myia_qdrant/scripts/diagnostics/read_episodes.py roo_tasks_semantic_index
+
+# horloge : nombre de lignes d'accès à durée négative, tout endpoint (64 le 22/12 ; attendu 0 une fois l'horloge corrigée)
+docker logs qdrant_production 2>&1 | grep -c -E '" -[0-9]+\.[0-9]+[[:space:]]*$'
 ```
 
 Sources : `C:\ProgramData\maint-scripts\logs\reclaim-wsl-memory.log` et le journal du banc sont en **heure locale** ;
