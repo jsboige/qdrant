@@ -34,8 +34,12 @@ services:
     deploy:
       resources:
         limits:
-          # Limite maximale de mémoire: 18 GB (augmenté pour migration dim=2560)
-          memory: 18G
+          # Limite maximale de mémoire: 8 GB (baissée de 18 GB le 22/12/2026, demande
+          # Maintenance — siège sous pression mémoire : students = 352 collections `ws-*`
+          # de code, anon mesuré 0,57 Gio, le reste était du file cache évincable).
+          # Appliqué À CHAUD (`docker update --memory 8g --memory-swap 16g`) : aucun
+          # recreate requis ; cette ligne aligne le prochain recreate sur le réglage réel.
+          memory: 8G
           # Limite maximale de CPU: 12 cœurs (vs 16 production)
           cpus: '12'
         reservations:
