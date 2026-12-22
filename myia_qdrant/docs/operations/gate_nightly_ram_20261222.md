@@ -144,10 +144,11 @@ sur la série **00:30 → 01:07** ;
 **minimum < 25 Go ⇒ dry-run posté puis `Disable-ScheduledTask`**, vérifié par `State` + `schtasks`
 (jamais `NextRunTime`) ; réarmement au sweep de 06:17Z si aucun run en vol et F: ≥ 550 Go.
 Le verdict est celui de l'instrument, rien d'autre : **exit 0 = la nightly part à 02:17 ; exit 1, 2
-ou 3 = elle ne part pas** (dry-run posté, puis désarmement ; en 2 ou 3, Maintenance est prévenu : sa
-règle ne couvre pas l'absence de mesure). Aucune lecture de la soirée ne vaut
-décision : à 16–19 Go disponibles vers 20 h (minimum 9,07 Go mesuré entre 20:30 et 21:13 locales),
-le départ est peu probable, mais seules les lectures de 00:30 → 01:07 tranchent.
+ou 3 = elle ne part pas** (dry-run posté, puis désarmement ; en 2 ou 3, Maintenance est prévenu :
+accord donné pendant la soirée du 22/12 — « pas de mesure = pas de départ cette nuit »). Aucune
+lecture de la soirée ne vaut décision : à 16–19 Go disponibles vers 20 h (minimum 9,07 Go mesuré
+entre 20:30 et 21:13 locales), le départ est peu probable, mais seules les lectures de 00:30 → 01:07
+tranchent.
 **Nuit du 23 → 24/12 : seuil abaissé à 15,3 Go (hors ROUGE)** ; la réduction des runners CoursIA
 (≈ 18 Go dans la VM) est **demandée, non acquise** — réponse attendue avant 20 h locales.
 Maintenance relève la mémoire de chaque conteneur toutes les 15 min cette nuit.
@@ -160,6 +161,28 @@ plus de 10 min : mesure partielle ou sonde aveugle). 2 et 3 se traitent comme HO
 Prouvé par exécution sur ses sept chemins (22/12 20:32Z) : fenêtre 20:30 → 21:13 du 22/12, 22 relevés,
 minimum **9,07 Go à 21:09:29**, `HOLD`, exit 1 ; série en retard → exit 3 ; nuit du 18/12 → `GO`
 25,82 Go, exit 0 ; nuit du 21/12 → `HOLD` 22,93 Go, exit 1.
+
+### Deuxième série, pour la nuit du 23 → 24/12 seulement (`--fallback`)
+
+Accord de Maintenance en soirée du 22/12 : **une série muette ne doit pas coûter une troisième nuit
+sans copie**. Si la boîte noire manque ou retarde (code 2 ou 3), lire la série indépendante
+`C:\ProgramData\maint-scripts\logs\commit-pressure\commit-<jour>.csv` (relevé toutes les **5 min**,
+`ts_utc` en **UTC**, colonne `avail_gb`). Le fichier est nommé par jour **local** (mesuré :
+`commit-20261222.csv` va de `2026-12-21T23:02:07Z` à `2026-12-22T21:12:12Z`) et ses lignes sont en
+UTC, donc à cheval sur deux dates UTC : le lecteur les convertit en heure locale, garde le jour
+demandé et la fenêtre 00:30 → 01:07 locales. Commande : `… gate_ram_check.py 20261224 15.3 00:30
+01:07 --fallback` ; codes ajoutés **4 = GO** et **5 = HOLD** (décidés sur la série de secours) ;
+**2 ou 3 = aucune des deux séries** ⇒ pas de départ, et Maintenance prévenu. Sans `--fallback`, la
+série de secours n'est jamais lue (règle de la nuit du 22 → 23/12 = boîte noire seule).
+**Biais mesuré de la série de secours** (9 nuits où les deux existent, 14 → 22/12) : même grandeur
+(18/12 00:27 locales : boîte noire 41,62 Go, commit-pressure 41,0) mais sur 00:30 → 01:07 son
+minimum est **+0,15 à +1,84 Go au-dessus** de celui de la boîte noire (moyenne +0,2) — les 5 min
+ratent les creux brefs ; à 15,3 Go aucune classification ne change sur ces 9 nuits ; à 25 Go le
+17/12 basculerait (boîte noire 24,55, commit-pressure 25,20).
+Chemins prouvés par exécution 22/12 21:14–21:18Z : boîte noire cachée → 22/12 `HOLD` 20,10 Go
+(exit 5), 15/12 `GO` 25,40 Go (exit 4), 08 et 13/12 aucune mesure (exit 2) ; secours en retard
+(exit 3) ; boîte noire en retard + `--fallback` → décision sur la série de secours (exit 5) ;
+boîte noire saine → secours jamais lu (exit 0).
 
 Autres bornes inchangées : `-CreateTimeoutSec` = 28 800 s ; un dépassement se récupère par REUSE
 (uniquement si le moteur n'a pas redémarré) ; jamais un second build en vol ; aucun lot lourd avant
