@@ -45,7 +45,9 @@ Closes the detection blind spot behind the 2026-08-16/17 "qdrant HS" reports: th
 (qdrant was 200 everywhere). The embedding backend is a **SPOF on po-2026** (vLLM
 `qwen3-4b-awq-embedding` :8004); when po-2026 dies, its own watchdogs die with it. This watchdog
 runs on **ai-01** (a different machine) and alerts on the roosync dashboards
-(workspace-qdrant + global) within 5 min of the cut.
+(workspace-qdrant + global) within 5 min of the cut. Since 2026-12-22 the alert is posted
+through the canonical PostgreSQL writer `rsm-dashboard-append.mjs` (`node`, `--message-id`
+stable per episode → idempotent re-post); the G: `.md` files are no longer appended to.
 
 Probes: backend `http://192.168.0.51:8004/health` (vLLM) · proxy `https://embeddings.myia.io/v1/models`
 (**401/404 = alive**, 5xx/000 = down) · qdrant `http://localhost:6333/healthz` (alert context only,

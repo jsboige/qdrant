@@ -37,9 +37,13 @@
       3   = backend + proxy DOWN
       124 = self-timeout (un appel HTTP a hang, force-exit)
 
-    Alerte = append markdown au format roosync (`### [ISO] machine|workspace`) sur
-    les dashboards. Risque de course avec la condensation MCP (faible : appends
-    petits) — accepte, cf. README.md.
+    Alerte = post sur les dashboards roosync par le canal canonique
+    `rsm-dashboard-append.mjs` (ecriture PostgreSQL + journal, idempotence par
+    `--message-id`). Depuis le 22/12 (#4131, TASK roo-extensions) le fichier G:
+    n'est PLUS ecrit : les dashboards sont servis par PostgreSQL et un Add-Content
+    sur le .md n'etait lu par personne (il etait ecrase au prochain export).
+    Le corps commence par [ERROR][WATCHDOG] / [WARN][WATCHDOG] / [DONE][WATCHDOG]
+    SANS gras autour du titre (le validateur refuse une premiere ligne sans [TAG]).
 
     REMEDIATION NON INCLUSE volontairement : l'infra du siege backend appartient a
     sa lane (po-2023:Maintenance) — depuis ai-01 on ne redemarre rien sur une infra
@@ -69,8 +73,8 @@ param(
     [string]$ProxyUrl         = 'https://embeddings.myia.io/v1/models',
     [string]$QdrantUrl        = 'http://localhost:6333/healthz',
     [string]$StateDir         = 'C:\ProgramData\maint-scripts\logs',
-    [string]$DashboardQdrant  = 'G:\Mon Drive\Synchronisation\RooSync\.shared-state\dashboards\workspace-qdrant.md',
-    [string]$DashboardGlobal  = 'G:\Mon Drive\Synchronisation\RooSync\.shared-state\dashboards\global.md',
+    [string]$NodeExe          = 'node',
+    [string]$DashboardAppendScript = 'D:\roo-extensions\mcps\internal\servers\roo-state-manager\scripts\rsm-dashboard-append.mjs',
     [string]$MachineId        = '',
     [string]$WorkspaceId      = 'qdrant-watchdog',
     [int]$HttpTimeoutSeconds  = 10,
@@ -165,13 +169,45 @@ function Write-State {
     $State | ConvertTo-Json | Set-Content -Path $stateFile -Encoding UTF8
 }
 
-function Append-Dashboard {
-    param([string]$Path, [string]$Body)
-    if ($DryRun) { return }
-    if (-not (Test-Path $Path)) { Log "Dashboard introuvable, skip: $Path" "WARN"; return }
-    $header = "### [$((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ'))] $MachineId|$WorkspaceId"
-    Add-Content -Path $Path -Value ("`n$header`n`n$Body`n") -Encoding UTF8
-    Log "Alert dashboard: $Path"
+# Etiquette compacte UTC pour un --message-id stable : 2026-12-22T05:02:33.750Z -> 20261222T050233Z
+function ConvertTo-CompactStamp {
+    param($Value)
+    $dt = Get-DateTimeValue $Value
+    if ($null -eq $dt) { $dt = [DateTime]::UtcNow }
+    return $dt.ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
+}
+
+# #4131 (TASK roo-extensions 22/12) : les dashboards sont servis par PostgreSQL ; un
+# Add-Content sur le fichier G: n'est lu par personne (et se fait ecraser au prochain
+# export). On poste par le script canonique rsm-dashboard-append.mjs (ecriture PG +
+# journal, idempotence par --message-id). Le corps passe par un fichier temporaire
+# UTF-8 sans BOM au nom simple (exige par --content-file). Exit 0 = poste ; tout
+# autre code = ECHEC journalise en ERROR. Le fichier G: n'est plus ecrit.
+function Send-DashboardPost {
+    param([string]$Dashboard, [string]$MessageId, [string]$Body)
+    if ($DryRun) { Log "DryRun: post non envoye -> $Dashboard ($MessageId)" "INFO"; return $true }
+    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("embwatch-body-" + $PID + "-" + [Guid]::NewGuid().ToString('N').Substring(0, 8) + ".txt")
+    try {
+        [System.IO.File]::WriteAllText($tmp, $Body, (New-Object System.Text.UTF8Encoding($false)))
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $out = & $NodeExe $DashboardAppendScript --dashboard $Dashboard --machine $MachineId --author-workspace $WorkspaceId --message-id $MessageId --content-file $tmp 2>&1
+        $code = $LASTEXITCODE
+        $sw.Stop()
+        $ms = [int]$sw.Elapsed.TotalMilliseconds
+        if ($code -eq 0) {
+            Log "Post $Dashboard OK (id=$MessageId) en ${ms}ms"
+            return $true
+        }
+        $txt = (($out | Out-String) -replace '\s+', ' ').Trim()
+        if ($txt.Length -gt 300) { $txt = $txt.Substring(0, 300) }
+        Log "Post $Dashboard ECHEC (exit=$code) id=$MessageId en ${ms}ms : $txt" "ERROR"
+        return $false
+    } catch {
+        Log ("Post $Dashboard ECHEC (exception) id=" + $MessageId + " : " + $_.Exception.Message) "ERROR"
+        return $false
+    } finally {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # ========== PROBES ==========
@@ -216,13 +252,15 @@ if ($exitCode -eq 0) {
         $downSince = Get-DateTimeValue $st.since
         $downMin = if ($downSince) { [Math]::Round((($now - $downSince).TotalMinutes)) } else { '?' }
         $body = @"
-**[DONE][WATCHDOG] Chemin semantique RESTAURE — sondes backend + proxy de nouveau vertes**
+[DONE][WATCHDOG] Chemin semantique RESTAURE — sondes backend + proxy de nouveau vertes
 - Probes: backend :8004 = $($b.code)/$($b.ms)ms · proxy = $($p.code)/$($p.ms)ms · qdrant = $qStatus
 - Down depuis: $($st.since) — duree: $downMin min
 — $MachineId embedding_watchdog.ps1
 "@
-        Append-Dashboard $DashboardQdrant $body
-        Append-Dashboard $DashboardGlobal $body
+        # id stable de l'episode (meme si le run est tue par le self-timeout : le renvoi est un no-op)
+        $midUp = "embwatch-up-" + (ConvertTo-CompactStamp $st.since)
+        Send-DashboardPost 'workspace:qdrant' $midUp $body | Out-Null
+        Send-DashboardPost 'global' $midUp $body | Out-Null
     }
     Write-State @{ state = 'up'; since = ''; lastAlert = ''; pending = '' }
     Log "State UP. No alert." "INFO"
@@ -269,7 +307,7 @@ if ($alertNow) {
         $reco     = "alerter la lane du siege backend (po-2023:Maintenance) sur son dashboard — depuis ai-01 on ne redemarre rien sur une infra d'autrui. NB : les episodes recents se sont souvent retablis SEULS en <10 min — verifier l'etat AVANT d'escalader"
     }
     $body = @"
-**$headline**
+$headline
 - Fautes: $($faults -join ' ; ')
 - Qdrant: $qStatus (roo_tasks ~2M pts, backup 03:17 OK — PAS un down qdrant)
 - Depuis: $sinceStr
@@ -277,10 +315,13 @@ if ($alertNow) {
 - Re-alerte auto dans $ReAlertMinutes min si persiste
 — $MachineId embedding_watchdog.ps1
 "@
-    Append-Dashboard $DashboardQdrant $body
-    Append-Dashboard $DashboardGlobal $body
-    Write-State @{ state = 'down'; since = $sinceStr; lastAlert = $now.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ'); pending = '' }
-    Log ("ALERT posted (exit=$exitCode). State=down since=$sinceStr") "ERROR"
+    # id stable par episode : embwatch-down-<since UTC compact>-<n° de re-alerte>
+    $seq = if ($st.state -eq 'down' -and $st.n) { [int]$st.n + 1 } else { 1 }
+    $midDown = "embwatch-down-" + (ConvertTo-CompactStamp $sinceStr) + "-$seq"
+    Send-DashboardPost 'workspace:qdrant' $midDown $body | Out-Null
+    Send-DashboardPost 'global' $midDown $body | Out-Null
+    Write-State @{ state = 'down'; since = $sinceStr; lastAlert = $now.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ'); pending = ''; n = $seq }
+    Log ("ALERT posted (exit=$exitCode). State=down since=$sinceStr (id=$midDown)") "ERROR"
 } else {
     Log "DOWN persistant, re-alerte pas due (cooldown $ReAlertMinutes min). Silence." "WARN"
 }
