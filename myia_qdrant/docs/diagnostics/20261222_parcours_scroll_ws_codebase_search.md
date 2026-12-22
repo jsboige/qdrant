@@ -1,6 +1,6 @@
 # Parcours de pages `ws-*` : couverture de `codebase_search` — et l'épisode de 17:37Z
 
-**Lane :** myia-ai-01:qdrant · **Date :** 22/12/2026 (mesures entre 17:45Z et 18:49Z) · **Portée :** lecture seule
+**Lane :** myia-ai-01:qdrant · **Date :** 22/12/2026 (mesures 17:45Z → 18:49Z ; corrections du 19:10Z) · **Portée :** lecture seule
 **Origine :** deux questions de la lane Maintenance (ai-01), vers 17:42Z — « quelque chose tourne-t-il chez qdrant ? »,
 « les parcours de pages `ws-*` sont-ils attendus ? ». Maintenance porte le sujet mémoire dans
 `jsboige/roo-extensions#5641` ; le banc d'évaluation est suivi dans `jsboige/roo-extensions#5526`.
@@ -16,7 +16,7 @@
 | Quelque chose tourne-t-il chez qdrant ? | Non : aucun build de cliché (le rattrapage est mort à 14:59:03Z), aucun run de sauvegarde, aucun script de la lane. | VERIFIÉ (17:45Z) |
 | Les parcours `ws-*` sont-ils attendus ? | Oui : le comptage de couverture de `codebase_search` (RSM). 85 % des `scroll` du journal, 83 % des pages. | VERIFIÉ |
 | Expliquent-ils les lectures lentes ? | Non, pas à eux seuls : 3 parcours complets tiennent dans la fenêtre de 99 min sans défaut, à ≤ 0,67 s par page. | VERIFIÉ |
-| D'où vient l'épisode de 17:37Z ? | Il suit le tir du banc `Roo-Eval-Harness-2609` à 17:37:01Z, sans aucun build en vol. | VERIFIÉ (deux horloges) |
+| D'où vient l'épisode de 17:37Z ? | Il **commence** avec le tir du banc `Roo-Eval-Harness-2609` à 17:37:01Z, sans aucun build en vol ; à partir de 17:37:46Z, une purge de cache **forcée** (test lancé par Maintenance) s'y mêle. | VERIFIÉ (deux horloges) + RAPPORTE |
 
 ## 2. Les parcours `ws-*` = couverture de `codebase_search`
 
@@ -58,45 +58,67 @@ Deux horloges indépendantes, lues le 22/12 (VERIFIÉ) :
 | 17:37:07.99 → 17:37:27.39 | journal d'accès | **première requête vecteur : 19,40 s** |
 | 17:37:29 → 17:37:53 | journal d'accès | quatre requêtes vecteur enchaînées : 7,81 · 3,71 · 4,63 · 6,00 s |
 | 17:37:27 → 17:40:06 | `read_episodes.py` | **10 défauts de lecture** sur la cible (7 scrolls, 3 requêtes vecteur ; 5,06 à 19,40 s), 0 `5xx` |
-| 17:37:46 | journal `reclaim-wsl-memory.log` (Maintenance, heure locale 18:37:46) | `drop_caches` exécuté, décidé sur l'échantillon de 17:37:39Z |
+| 17:37:46 | journal `reclaim-wsl-memory.log` (heure locale 18:37:46), mention « Force » | `drop_caches` **forcé : un test lancé à la main par Maintenance**, pas la purge automatique (RAPPORTÉ) ; ≈ 19 Go de cache vidés en plein épisode (RAPPORTÉ) |
 | 17:38:20 → 17:40:13 | journal d'accès | 14 requêtes vecteur à 0,13 à 1,27 s |
 | 17:40:15.72 | journal d'accès | **dernière requête du banc** (`codebase_search`, 0,80 s) ; un parcours de 185 pages s'arrête à 17:40:16Z |
 
-- **Aucun build en vol** : le rattrapage de la nightly est mort à 14:59:03Z, le tir de 02:17 est armé. Le banc seul
-  suffit donc à produire un épisode, à son créneau actuel (18:37 locales depuis le 19/12, avant 02:37).
+- **Aucun build en vol** : le rattrapage de la nightly est mort à 14:59:03Z, le tir de 02:17 est armé. Le banc
+  **couvre le début** : les trois premières requêtes vecteur lentes (19,40 s, 7,81 s, 3,71 s) finissent **avant** la
+  purge de 17:37:46Z — la quatrième la chevauche, la cinquième la suit. **À partir de 17:37:46Z, l'épisode mêle le
+  banc et la purge forcée** : le banc seul ne rend pas compte des 2 min 40 de lenteur, jusqu'à 17:40:06Z.
 - **Fin du banc** : `Duration 191.96s` dans son journal ; dernière requête moteur finie à 17:40:15.72Z. Le parcours de
   `ws-d2ffdbaa832aed16` s'arrête à 185 pages (plafond du code : 1 200 ; pages ≤ 0,07 s) dans la même seconde —
   coupé par la fin du processus : **SUPPOSÉ**.
 - **Journal du banc** (`%TEMP%\eval-harness-2609\run-20261222-183702.log`) : `Tests 4 failed | 6 passed (10)` ;
   `roosync_search` 1 PASS (30,4 s), 4 FAIL (22,7 · 38,4 · 35,0 · 1,5 s) ; 2 `[INCONCLUSIVE] Storm guard active:
   Qdrant index not healthy (status=degraded)` ; `codebase_search` PASS (3 247 ms) ; résultat de tâche 1.
-- **Mémoire** (journal de Maintenance, heure locale) : mémoire engagée de la VM 152,6 Go à 17:36:31Z → **158,5 Go à
-  17:37:39Z**, disponible Windows 20,1 → 16,7 Go ; la purge qui suit est **consécutive** à cette hausse dans l'ordre
-  des horodatages, elle ne la précède pas. Que les pages soient celles des recherches à froid du banc est **SUPPOSÉ**
-  (cache fichier du cgroup : 11,59 Gio à 18:27Z, dont 10,67 inactifs) — non mesuré.
-- **La cause de la lenteur n'est pas établie.** Ce qui est mesuré : l'ordre. Une horloge lue après une autre ne dit
-  pas pourquoi.
+- **Mémoire** (RAPPORTÉ par Maintenance, relevé toutes les 35 s) : mémoire réservée de la VM 152,6 Go à 17:37:04Z →
+  158,5 Go à 17:37:39Z → 163,6 Go à 17:42:05Z ; physique 108,2 Go à 17:35:29Z → 113,8 Go à 17:37:31Z → 118,7 Go à
+  17:41:29Z. La hausse commence **avant** la purge, dans la même minute que le banc. Mon relevé du même journal
+  (échantillons de 5 min) : 152,6 Go à 17:36:31Z → 158,5 Go à 17:37:39Z, disponible Windows 20,1 → 16,7 Go. Que les
+  pages soient celles des recherches à froid du banc est **SUPPOSÉ** (cache fichier du cgroup : 11,59 Gio à 18:27Z,
+  dont 10,67 inactifs) — non mesuré.
+- **La cause de la lenteur n'est pas établie.** Ce qui est mesuré : l'ordre. **Mesure propre prévue le 23/12** : tir
+  du banc à 18:37:00 locales, sans purge forcée entre 18:20 et 18:50 locales (RAPPORTÉ, Maintenance) ; la purge
+  automatique peut encore tomber dans cette plage.
 
-## 4. Écart d'instrument : durées négatives dans le journal
+## 4. Écart d'instrument : durées négatives, horloge murale qui recule
 
 VERIFIÉ : **64 lignes d'accès portent une durée négative** (`… "qdrant-js/1.20.0" -1.551213`), de −0,052 à −1,577 s
 (médiane −1,034 s), **toutes entre 13:27:15Z et 15:52:50Z**, toutes `200`, réparties sur 45 minutes (1 à 3 par
 minute) ; 29 sur la collection cible. **Cinq archives du 19 → 22/12 (≈ 1,9 M de lignes) n'en contiennent aucune.**
-Cause non établie ; l'amplitude n'est pas tenue pour la durée réelle.
 
-**Conséquence :** les instruments dont l'expression régulière finit par `([\d.]+)` ignorent ces lignes sans le dire —
+**Cause : l'horloge murale de la VM recule** (RAPPORTÉ par Maintenance, `jsboige/Maintenance#657` : le service de
+calage de WSL et `systemd-timesyncd` corrigent la même horloge en sens contraire, sauts dès 0,4 s d'écart). VERIFIÉ de
+mon côté par un instrument qui ne lit que le journal : dans un parcours page par page d'une collection `ws-*`, le
+client demande la page suivante dès la précédente revenue ; l'écart entre le **début** d'une page (fin − durée, durée
+sur horloge monotone) et la **fin** de la précédente (horodatage mural) vaut donc quelques ms. Sur 18 585 écarts :
+médiane **+7,6 ms**, **22 écarts négatifs** de −0,32 à −1,12 s, intervalle **30 à 31 s**, du 13:34:57Z au 15:15:34Z ;
+**0 écart négatif sur 10 479 après le dernier**. Cadence et amplitudes du même ordre que les sauts rapportés (≈ 32 s,
+1,33 à 1,67 s) ; aucun saut mesuré dans l'épisode de 17:37Z.
+
+**Conséquences pour la lecture.** Sur 13:27 → 15:52Z, les durées négatives sont inexploitables **et une durée positive
+peut être fausse de la taille d'un saut** (l'épisode de 15:16Z garde son ordre, à ≈ 2 s près). Hors cette plage,
+l'instrument ne voit rien ; Maintenance rapporte de nouveaux sauts plus petits à 18:31:03, 18:31:04, 19:01:43 et
+19:03:53Z : **la règle tient jusqu'à l'application du correctif, et après.** Correctif proposé par Maintenance
+(arrêt de `systemd-timesyncd`, sans coupure, réversible) = **sous arbitrage user**, la VM étant partagée ; rien à
+faire de la lane.
+
+**Instruments :** ceux dont l'expression régulière finit par `([\d.]+)` ignorent ces lignes sans le dire —
 `read_episodes.py`, `write_concurrency.py`, `clean_window.py`, `query_idle_gap.py`, `swap_sign_test.py`,
-`qdrant_traffic_stats.py`. Ce jour-là : 0,06 % des lignes, durée par ailleurs illisible. **Documenté, non corrigé**
-dans ces six scripts ; `scroll_series.py` compte la page et tient sa durée pour inconnue.
+`qdrant_traffic_stats.py` (0,06 % des lignes ce jour-là). **Documenté, non corrigé** dans ces six scripts, et
+insuffisant : un saut de l'horloge murale reste dans les durées positives. `scroll_series.py` compte la page et tient
+sa durée pour inconnue.
 
 ## 5. Qui porte quoi
 
 | Sujet | Porteur | État au 22/12 18:49Z |
 |---|---|---|
-| Relevé mémoire du siège, purges `drop_caches` | Maintenance (ai-01), `roo-extensions#5641` | ouvert ; cette lane fournit les heures à la seconde |
+| Relevé mémoire du siège, purges `drop_caches` | Maintenance (ai-01), `roo-extensions#5641` | ouvert ; cette lane fournit les heures à la seconde ; purge forcée de 17:37:46Z = test de Maintenance |
+| Horloge murale de la VM qui recule | Maintenance (ai-01), `jsboige/Maintenance#657` | cause rapportée, cadence et amplitudes vérifiées par cette lane ; correctif sous arbitrage user |
 | Banc `Roo-Eval-Harness-2609` (créneau, gardes) | roo-extensions, `roo-extensions#5526` | ouvert ; 4e tir hors build signalé par cette lane |
-| Instrument `scroll_series.py`, cette note | lane qdrant | PR du fork (non fusionnée sans arbitrage, Q27) |
-| Durées négatives dans les six autres instruments | lane qdrant | à faire |
+| Instrument `scroll_series.py`, cette note | lane qdrant | PR #123 du fork (non fusionnée sans arbitrage, Q27) |
+| Durées négatives dans les six autres instruments | lane qdrant | documenté ; le saut peut aussi entrer dans une durée positive |
 
 ## 6. Reproduire
 
@@ -110,5 +132,7 @@ docker logs qdrant_production 2>&1 | python myia_qdrant/scripts/diagnostics/read
 ```
 
 Sources : `C:\ProgramData\maint-scripts\logs\reclaim-wsl-memory.log` et le journal du banc sont en **heure locale** ;
-le journal d'accès et les dashboards en **UTC**. Une ligne d'accès est datée à sa **fin**. Le journal d'accès du
+le journal d'accès et les dashboards en **UTC**. Une ligne d'accès est datée à sa **fin**. **La mention « Force » du
+journal de purge signifie une purge forcée à la main**, pas la purge automatique — la lire avant d'attribuer l'effet.
+L'horodatage du journal d'accès vient de l'**horloge murale** de la VM, qui peut reculer (§4). Le journal d'accès du
 conteneur est une fenêtre glissante : archiver le dump (`D:\qdrant-backups\access-logs\`) avant qu'il tourne.

@@ -22,9 +22,14 @@ Aucune requete n'est emise vers le moteur.
 
 Duree NEGATIVE : le journal peut ecrire une duree avec un signe moins (`-1.551213`). Mesure le
 22/12 : 64 lignes, toutes entre 13:27:15Z et 15:52:50Z, aucune dans cinq archives des 19 -> 22/12
-(~1,9 M de lignes) ; cause non etablie. Ici la page est COMPTABILISEE, sa duree est tenue pour
-inconnue (hors `somme_s`, hors `max_s`, debut = fin de reponse). Les instruments qui terminent
-leur regex par `([\\d.]+)` ignorent ces lignes.
+(~1,9 M de lignes). Cause : l'horloge murale de la VM recule (rapporte par Maintenance, deux
+services la corrigent en sens contraire ; jsboige/Maintenance#657) -- verifie depuis ce journal :
+22 ecarts negatifs de 0,32 a 1,12 s, espaces de 30-31 s, entre le debut d'une page de parcours
+(duree sur horloge monotone) et la fin de la precedente (horodatage mural). La duree vient donc
+d'une horloge murale qui peut reculer : sur une telle plage, une duree POSITIVE peut aussi etre
+fausse de la taille d'un saut. Ici la page est COMPTABILISEE, sa duree est tenue pour inconnue
+(hors `somme_s`, hors `max_s`, debut = fin de reponse). Les instruments qui terminent leur regex
+par `([\\d.]+)` ignorent ces lignes.
 """
 import collections
 import re
