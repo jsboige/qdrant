@@ -147,8 +147,59 @@ nsenter() {
     Remove-Item Env:\SCEN -ErrorAction SilentlyContinue
 }
 
+# --- 2d) probe_srv_alias.sh (D6, panne du 12/12/2026) : hors root = NON MESURE, jamais DEAD ---
+# Le script REEL est execute par Git Bash (aucun wsl, aucun nsenter reel) :
+#   (a) tel quel, non root (uid MSYS != 0) => verdict distinct NOT-MEASURED-NEED-ROOT, exit 3,
+#       AUCUNE ligne proxy-alias-*/NO-PROXY-NS-FOUND (avant : faux "alias mort" sur alias sain) ;
+#   (b) racine /proc reecrite sur la fixture de [2c] + id() factice rendant 0 => les verdicts
+#       existants sont inchanges : ok / DEAD / NO-PROXY-NS-FOUND.
+$probeSh = (Resolve-Path (Join-Path $PSScriptRoot '..\monitoring\probe_srv_alias.sh')).Path
+$probeTxt = [IO.File]::ReadAllText($probeSh)
+if ($probeTxt -match "`r") { Write-Host "[2d] FAIL : probe_srv_alias.sh contient des CR (CRLF) -- la charge bash serait empoisonnee"; $fail++ }
+if (-not $bashExe -or -not $fx) {
+    Write-Host "[2d] SKIP : bash.exe ou fixture [2c] indisponible -- probe_srv_alias.sh NON MESURE"
+} else {
+    $probeU = $probeSh -replace '\\', '/'
+    $probeP = '/' + $probeU.Substring(0, 1).ToLower() + $probeU.Substring(2)
+    # (a) tel quel, non root
+    $outA = & $bashExe "$probeP" 2>&1 | Out-String
+    $rcA = $LASTEXITCODE
+    $okA = ($rcA -eq 3) -and ($outA -match 'NOT-MEASURED-NEED-ROOT') -and ($outA -notmatch 'proxy-alias-(ok|DEAD)|NO-PROXY-NS-FOUND')
+    Write-Host ("[2d] non-root : exit={0} sortie='{1}' -> {2}" -f $rcA, $outA.Trim(), $(if ($okA) { 'PASS' } else { 'FAIL' }))
+    if (-not $okA) { $fail++ }
+    # (b) logique root : la meme source, racine /proc sur la fixture, id() factice a 0
+    $h2 = @'
+id() { echo 0; }
+nsenter() {
+  case "$*" in
+    *stat*) case "$SCEN" in ok) echo 285 ;; dead) echo 7 ;; unk) return 1 ;; esac ;;
+    *) return 0 ;;
+  esac
+}
+'@
+    $probeFx = $probeTxt.Replace('/proc/', "$fxP/proc/")
+    $probeFxSh = Join-Path $fx 'probe_srv_fx.sh'
+    [System.IO.File]::WriteAllText($probeFxSh, ($h2 + "`n" + $probeFx + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+    $p2cases = @(
+        @{ S = 'ok';   Comms = 'proxy'; Exp = 'proxy-alias-ok:pid=';                 No = 'DEAD|NO-PROXY-NS-FOUND'; Note = 'alias sain dans le ns proxy => proxy-alias-ok x4, sentinel=285' },
+        @{ S = 'dead'; Comms = 'proxy'; Exp = "proxy-alias-DEAD:pid=.*sentinel='7'"; No = 'proxy-alias-ok:';        Note = 'sentinel lu 7 != 285 => proxy-alias-DEAD (verdict inchange)' },
+        @{ S = 'ok';   Comms = 'aucun'; Exp = 'NO-PROXY-NS-FOUND';                   No = 'proxy-alias-(ok|DEAD)';  Note = 'aucun processus docker-desktop => NO-PROXY-NS-FOUND (verdict inchange)' }
+    )
+    foreach ($c in $p2cases) {
+        Set-Comms $c.Comms
+        $env:SCEN = $c.S
+        $out2 = (& $bashExe "$fxP/probe_srv_fx.sh" 2>&1 | Out-String)
+        $ok2 = ($out2 -match $c.Exp) -and ($out2 -notmatch $c.No) -and ($out2 -notmatch 'NOT-MEASURED-NEED-ROOT')
+        if ($c.Exp -eq 'proxy-alias-ok:pid=') { $ok2 = $ok2 -and (@(($out2 -split "`r?`n") | Where-Object { $_ -match '^proxy-alias-ok:pid=\S+ sentinel=285$' }).Count -eq 4) }
+        Write-Host ("[2d] root {0,-5} comms={1,-5} -> {2} ({3})" -f $c.S, $c.Comms, $(if ($ok2) { 'PASS' } else { 'FAIL' }), $c.Note)
+        if (-not $ok2) { $fail++; ($out2 -split "`r?`n") | ForEach-Object { Write-Host "      $_" } }
+    }
+    Remove-Item Env:\SCEN -ErrorAction SilentlyContinue
+}
+
 # --- 3) tests unitaires du code PS reel ---
-$startMark = '$aliasVerdict = ""'
+# D3 (12/12) : le bloc est devenu la fonction Repair-Pid1Alias (appelee en Phase 4b, rejouee en Phase 6).
+$startMark = 'function Repair-Pid1Alias {'
 $endMark = '# --- Phase 5:'
 $s = $text.IndexOf($startMark); $e = $text.IndexOf($endMark)
 if ($s -lt 0 -or $e -lt 0) { Write-Host "[3] marqueurs de bloc INTROUVABLES"; exit 1 }
@@ -190,6 +241,32 @@ foreach ($c in $cases) {
     $ok = ($script:Calls -eq $c.ExpCalls) -and $last.StartsWith("[$($c.ExpLvl)]") -and ($last -like "*$($c.ExpTxt)*") -and ($script:AliasKo -eq $c.ExpKo) -and ($script:AliasVerified -eq $c.ExpVrf)
     Write-Host ("[3] cas {0,-7} appels={1} ko={2} verified={3} -> {4}" -f $c.Mode, $script:Calls, $script:AliasKo, $script:AliasVerified, $last)
     if (-not $ok) { Write-Host "    FAIL (attendu appels=$($c.ExpCalls), [$($c.ExpLvl)] *$($c.ExpTxt)*, ko=$($c.ExpKo), verified=$($c.ExpVrf))"; $fail++ }
+}
+# --- 3b) rejeu (D3, panne du 12/12/2026) : Repair-Pid1Alias -Replay, code REEL -- wsl.exe factice ---
+# La Phase 6 rejoue la reparation quand Docker est pret. Un rejeu SOURD ne change RIEN (le verdict
+# de la Phase 4b est conserve, positif comme negatif) ; un rejeu OK efface une preuve negative
+# devenue perimee ; un rejeu KO en pose une (exit 11 par la Phase 6).
+$r3cases = @(
+    @{ Id = 'R1'; First = 'ko';    Replay = 'repare'; ExpKo = $false; ExpVrf = $true;  ExpCalls = 1; ExpLvl = 'OK';   ExpTxt = 'Rejeu Alias';  Note = 'preuve negative puis rejeu OK => KO efface, alias verifie' },
+    @{ Id = 'R2'; First = 'sourd'; Replay = 'sain';   ExpKo = $false; ExpVrf = $true;  ExpCalls = 1; ExpLvl = 'OK';   ExpTxt = 'Rejeu Alias';  Note = 'sonde sourde puis rejeu OK => verifie' },
+    @{ Id = 'R3'; First = 'ko';    Replay = 'sourd';  ExpKo = $true;  ExpVrf = $false; ExpCalls = 3; ExpLvl = 'WARN'; ExpTxt = 'conserve';    Note = 'preuve negative puis rejeu SOURD => KO conserve (sonde muette n efface rien)' },
+    @{ Id = 'R4'; First = 'sain';  Replay = 'ko';     ExpKo = $true;  ExpVrf = $false; ExpCalls = 3; ExpLvl = 'ERR';  ExpTxt = 'Rejeu Alias';  Note = 'verifie puis rejeu KO => KO pose, verifie remis a faux' },
+    @{ Id = 'R5'; First = 'sourd'; Replay = 'sourd';  ExpKo = $false; ExpVrf = $false; ExpCalls = 3; ExpLvl = 'WARN'; ExpTxt = 'conserve';    Note = 'sourd puis rejeu SOURD => toujours non mesure (ni ok ni ko)' }
+)
+foreach ($c in $r3cases) {
+    $script:Mode = $c.First; $script:Calls = 0; $script:Logs = @()
+    $script:AliasKo = $false; $script:AliasKoDetail = ""; $script:AliasVerified = $false
+    Invoke-Expression $block
+    $script:Mode = $c.Replay; $script:Calls = 0
+    Repair-Pid1Alias -Replay
+    $last = $script:Logs | Select-Object -Last 1
+    $ok = ($script:Calls -eq $c.ExpCalls) -and $last.StartsWith("[$($c.ExpLvl)]") -and ($last -like "*$($c.ExpTxt)*") -and ($script:AliasKo -eq $c.ExpKo) -and ($script:AliasVerified -eq $c.ExpVrf)
+    # le detail d'un KO efface est vide ; un KO garde le prefixe PID-1
+    if (-not $c.ExpKo -and $script:AliasKoDetail -ne "") { $ok = $false }
+    if ($c.ExpKo -and -not ($script:AliasKoDetail -like 'PID-1 :*')) { $ok = $false }
+    if ($c.Replay -eq 'ko' -and -not ($script:AliasKoDetail -like '*rejeu*')) { $ok = $false }
+    Write-Host ("[3b] cas {0,-3} {1,-5} -> rejeu {2,-6} appels={3} ko={4} verified={5} detail='{6}' -> {7} ({8})" -f $c.Id, $c.First, $c.Replay, $script:Calls, $script:AliasKo, $script:AliasVerified, $script:AliasKoDetail, $(if ($ok) { 'PASS' } else { 'FAIL' }), $c.Note)
+    if (-not $ok) { $fail++; $script:Logs | ForEach-Object { Write-Host "      $_" } }
 }
 # --- 4) Phase 4 : label illisible => AUCUN umount (code PS reel extrait) ---
 $p4s = $text.IndexOf('$mountInfo = & wsl.exe'); $p4e = $text.IndexOf('if ($needMount) {')
@@ -314,6 +391,58 @@ foreach ($c in $finCases) {
     $ok = ($rc -eq $c.Exit) -and $last.StartsWith("[$($c.Lvl)]")
     Write-Host ("[7] cas {0,-3} exit={1,3} ko={2} -> {3}" -f $c.Id, $rc, $c.Ko, $last)
     if (-not $ok) { $fail++; Write-Host "    FAIL (attendu exit=$($c.Exit), [$($c.Lvl)])"; $script:Logs | ForEach-Object { Write-Host "      $_" } }
+}
+# --- 8) Phase 6 : attente Docker (D1, panne du 12/12) -- code REEL extrait, sondes factices ---
+# Avant : budget compte en iterations (180 x 2 s + sondes = 9 min 12 s reelles, annoncees "apres
+# 180s"), un seul essai, et exit 7 SANS compose des qu'une condition secondaire manquait -- alors
+# que le moteur Docker repondait (03:08:53 -> 03:15:39). Start-Sleep, Test-Path, docker.exe et
+# wsl.exe sont factices et LOCAUX au bloc ci-dessous ; la boucle tourne sur le chronometre REEL
+# avec des fenetres de 0,3 s. Verifie : budget reel, reessai, moteur joignable => compose TENTE
+# (aucun exit 7), moteur injoignable => exit 7 portant l'etat des trois conditions.
+$p8s = $text.IndexOf('$dockerReady = $false')
+$p8e = $text.IndexOf('# --- Phase 4b, rejeu')
+if ($p8s -lt 0 -or $p8e -lt 0 -or $p8e -le $p8s) { Write-Host "[8] marqueurs de l attente Docker INTROUVABLES"; exit 1 }
+$p8 = $text.Substring($p8s, $p8e - $p8s)
+# [8b] D3 : ordre statique dans le fichier -- definition < attente Docker < rejeu unique < scan proxy.
+$posDef = $text.IndexOf('function Repair-Pid1Alias {')
+$posWait = $text.IndexOf('$dockerReady = $false')
+$posReplay = $text.IndexOf('Repair-Pid1Alias -Replay')
+$posScan = $text.IndexOf('$proxyAliasOut = & wsl.exe')
+$nReplay = ([regex]::Matches($text, 'Repair-Pid1Alias -Replay')).Count
+$nCall = ([regex]::Matches($text, '(?m)^Repair-Pid1Alias\s*$')).Count
+$orderOk = ($posDef -ge 0) -and ($posDef -lt $posWait) -and ($posWait -lt $posReplay) -and ($posReplay -lt $posScan) -and ($nReplay -eq 1) -and ($nCall -eq 1)
+Write-Host ("[8b] ordre statique : definition={0} attente={1} rejeu={2} scan-proxy={3} n_rejeu={4} n_appel={5} -> {6}" -f $posDef, $posWait, $posReplay, $posScan, $nReplay, $nCall, $(if ($orderOk) { 'PASS' } else { 'FAIL' }))
+if (-not $orderOk) { $fail++ }
+& {
+    $Distro = 'Ubuntu'
+    $DockerWaitSec = 0.3; $DockerRetrySec = 0.3      # fenetres reelles de 0,3 s au lieu de 180 s + 60 s
+    function Start-Sleep { param($Seconds) $script:Sleeps++ }
+    function Test-Path { [CmdletBinding()] param([string]$Path) [bool]$script:UncOk }
+    # Le moteur repond a partir de la fenetre $script:EngineFromPass (9 = jamais).
+    function docker.exe { $global:LASTEXITCODE = $(if ($script:EngineFromPass -le $pass) { 0 } else { 1 }) }
+    function wsl.exe { $global:LASTEXITCODE = $(if ($script:SockOk) { 0 } else { 1 }) }
+    function Log { param($msg, $lvl = 'INFO') $script:Logs8 += "[$lvl] $msg" }
+    function FailExit { param([int]$Code, [int]$EventId, [string]$Message) $script:Logs8 += "[ERROR] $Message"; throw "EXIT:$Code" }
+    $p8cases = @(
+        @{ Id = 'P'; FromPass = 1; Unc = $true;  Sock = $true;  Exit = 0; Passes = 1; Lvl = 'INFO';  Txt = 'ready';            Note = 'les 3 conditions des la 1re fenetre => pret, 1 passe' },
+        @{ Id = 'X'; FromPass = 1; Unc = $false; Sock = $true;  Exit = 0; Passes = 2; Lvl = 'WARN';  Txt = 'compose est TENTE'; Note = '12/12 : moteur OK, proxy UNC jamais pret => reessai puis compose TENTE, aucun exit 7' },
+        @{ Id = 'S'; FromPass = 1; Unc = $true;  Sock = $false; Exit = 0; Passes = 2; Lvl = 'WARN';  Txt = 'compose est TENTE'; Note = 'idem, socket bind-mount jamais prete' },
+        @{ Id = 'Z'; FromPass = 9; Unc = $true;  Sock = $true;  Exit = 7; Passes = 2; Lvl = 'ERROR'; Txt = 'moteur=KO';         Note = 'moteur jamais joignable => exit 7 APRES le reessai, etat des conditions dans le message' },
+        @{ Id = 'R'; FromPass = 2; Unc = $true;  Sock = $true;  Exit = 0; Passes = 2; Lvl = 'INFO';  Txt = 'ready';            Note = 'reessai : moteur muet en fenetre 1, pret en fenetre 2' }
+    )
+    foreach ($c in $p8cases) {
+        $script:EngineFromPass = $c.FromPass; $script:UncOk = $c.Unc; $script:SockOk = $c.Sock
+        $script:Logs8 = @(); $script:Sleeps = 0
+        $rc = 0; $err = ''
+        try { . ([ScriptBlock]::Create($p8)) } catch { $err = $_.Exception.Message; if ($err -match '^EXIT:(\d+)$') { $rc = [int]$matches[1] } else { $rc = -99 } }
+        $last = $script:Logs8 | Select-Object -Last 1
+        $ok = ($rc -eq $c.Exit) -and ($dockerPasses -eq $c.Passes) -and $last.StartsWith("[$($c.Lvl)]") -and ($last -like "*$($c.Txt)*")
+        # un parcours de 2 fenetres laisse la trace de la 1re fenetre epuisee
+        if ($rc -eq 0 -and $c.Passes -gt 1 -and (($script:Logs8 -join ' ') -notmatch 'fenetre 1/2 epuisee')) { $ok = $false }
+        Write-Host ("[8] cas {0,-2} exit={1,3} passes={2} -> {3} ({4})" -f $c.Id, $rc, $dockerPasses, $(if ($ok) { 'PASS' } else { 'FAIL' }), $c.Note)
+        if (-not $ok) { $script:fail++; Write-Host "    FAIL (attendu exit=$($c.Exit), passes=$($c.Passes), [$($c.Lvl)] *$($c.Txt)*) erreur: $err" }
+        $script:Logs8 | ForEach-Object { Write-Host "      $_" }
+    }
 }
 Write-Host "RESULTAT : $(if ($fail -eq 0) { 'TOUT PASS' } else { "$fail ECHEC(S)" })"
 exit $fail

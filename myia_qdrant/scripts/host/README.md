@@ -23,12 +23,23 @@ the elevation). Has a **90 s .NET self-timeout** (force-exit) so a hung `wsl`/`d
 wedge the 2-min chain.
 
 Exit codes: `0` OK · `1` unmounted · `2` wrong label · `3` low collections · `4` device mismatch ·
-`9` container down with mount OK.
+`5` unknown state (never a remediation, whatever the streak) · `6` paused during a WSL backup ·
+`7` alias `/srv/qdrant-e` does not resolve the 285-byte sentinel in PID-1 (`ALIAS_PID1_ABSENT`) ·
+`9` container absent, stopped **or restart-looping** with mount OK · `124` self-timeout.
 
-> **Known cosmetic inconsistency (harmless):** the in-file exit-code *legend comment* still labels
-> code `9` as "no remediation". The **actual `TryRemediate` function is authoritative** and DOES
-> remediate 9 (eligible range `1–4, 9`, added 2026-05-28; the code-9 branch calls `TryRemediate`).
-> Verified against the live 07-14 auto-recovery. Faithfully preserved here as it is in live.
+> **Restart loop = positive proof (2026-12-19, outage of 12/12):** a container whose
+> `State.Restarting` is `true` (fallback: `docker exec` answering `is restarting`) used to be read as
+> `unknown-count` → `PROBE_ERROR`, i.e. **no remediation** (174 probes over 5 h 47). It is now
+> `CONTAINER_RESTARTING`, exit `9`, remediated through the existing code-9 channel on the first
+> probe; `probe_error_streak` counts the consecutive loop observations and carries the `ESCALADE`
+> line (and a Windows event 906) at `ProbeErrorEscalateAfter`. A **deaf** `wsl.exe` probe is still
+> never a failure: an unreachable Docker engine stays `unknown` (exit `5`).
+>
+> **PID-1 alias probe (2026-12-19, same outage):** Check 5 reads the 285-byte sentinel through
+> `/srv/qdrant-e` inside PID-1 (one `wsl.exe` call, `PROBE_RAN` marker), with `/mnt/qdrant-e` in
+> PID-1 as control. A read value != 285 exits `7` (`ALIAS_PID1_ABSENT`, remediated through the same
+> channel, escalated with event 907); a deaf probe, missing lines or a bad control stay "not
+> measured" (`ProbeUnknown`: exit `5` or `OK_DOCKER_PROOF`), never a gesture.
 
 ### `mount_qdrant_vhdx.ps1` — the mounter (elevated, idempotent)
 Mounts `E:\wsl-data\qdrant.vhdx` (label **`qdrant-e`**) into **PID-1's mount namespace** (Docker
@@ -45,7 +56,9 @@ Closes the detection blind spot behind the 2026-08-16/17 "qdrant HS" reports: th
 (qdrant was 200 everywhere). The embedding backend is a **SPOF on po-2026** (vLLM
 `qwen3-4b-awq-embedding` :8004); when po-2026 dies, its own watchdogs die with it. This watchdog
 runs on **ai-01** (a different machine) and alerts on the roosync dashboards
-(workspace-qdrant + global) within 5 min of the cut.
+(workspace-qdrant + global) within 5 min of the cut. Since 2026-12-22 the alert is posted
+through the canonical PostgreSQL writer `rsm-dashboard-append.mjs` (`node`, `--message-id`
+stable per episode → idempotent re-post); the G: `.md` files are no longer appended to.
 
 Probes: backend `http://192.168.0.51:8004/health` (vLLM) · proxy `https://embeddings.myia.io/v1/models`
 (**401/404 = alive**, 5xx/000 = down) · qdrant `http://localhost:6333/healthz` (alert context only,

@@ -42,7 +42,9 @@ $seenFile = Join-Path $stateDir 'backup-marker-ignored.seen'
 $selfStart = (Microsoft.PowerShell.Management\Get-Process -Id $PID).StartTime
 
 # The guard body, minus the functions replaced below, exits turned into throws.
+# The removed functions are kept aside: the REAL TryRemediate is executed at the end (code range).
 $body = $text
+$removed = @{}
 foreach ($fn in 'Log', 'TryRemediate', 'WriteState', 'NotifyEvent') {
     $m = [regex]::Match($body, "(?m)^function $fn \{")
     if (-not $m.Success) { Write-Host "function $fn not found"; exit 1 }
@@ -51,6 +53,7 @@ foreach ($fn in 'Log', 'TryRemediate', 'WriteState', 'NotifyEvent') {
         if ($body[$i] -eq '{') { $depth++ } elseif ($body[$i] -eq '}') { $depth--; if ($depth -eq 0) { $end = $i; break } }
     }
     if ($end -lt 0) { Write-Host "function $fn unterminated"; exit 1 }
+    $removed[$fn] = $body.Substring($m.Index, $end - $m.Index + 1)
     $body = $body.Remove($m.Index, $end - $m.Index + 1)
 }
 $body = $body -replace '(?m)^(\s*)exit (\d+)\s*$', '$1throw "EXIT:$2"'
@@ -74,6 +77,12 @@ function wsl.exe {
             elseif ($a -match 'blkid') {
                 @('PROBE_RAN')
                 if ($script:Mode -eq 'empty-label') { } elseif ($script:Mode -eq 'wrong-label') { 'other-label' } else { 'qdrant-e' }
+            }
+            elseif ($a -match 'ALIAS_SRV') {
+                # D3 : Check 5, l'alias /srv/qdrant-e dans PID-1. AliasDeaf = sonde sourde ; sinon
+                # les valeurs du cas (ALIAS_MNT = controle /mnt/qdrant-e dans PID-1, ALIAS_SRV = alias).
+                if ($script:AliasDeaf) { $global:LASTEXITCODE = -1; $script:Blind }
+                else { @('PROBE_RAN', "ALIAS_MNT=$($script:AliasMnt)", "ALIAS_SRV=$($script:AliasSrv)") }
             } else { @('PROBE_RAN') }
         }
     }
@@ -86,11 +95,20 @@ function docker.exe {
             'absent' { $global:LASTEXITCODE = 1; 'Error: No such object: qdrant_production'; return }
             'stopped' { $global:LASTEXITCODE = 0; 'false'; return }
             'bad-engine' { $global:LASTEXITCODE = 1; 'Cannot connect to the Docker daemon'; return }
-            default { $global:LASTEXITCODE = 0; 'true'; return }
+            default {
+                # Two distinct questions (D2): '{{.State.Running}}' then '{{.State.Restarting}}'.
+                # Running stays TRUE during a restart loop, so an answer that ignored the format
+                # string would read every healthy container as "restarting".
+                $global:LASTEXITCODE = 0
+                if ($a -match 'State\.Restarting') { if ($script:Docker -eq 'restarting') { 'true' } else { 'false' } } else { 'true' }
+                return
+            }
         }
     }
     if ($a -match '^exec') {
         if ($script:Docker -eq 'bad-exec') { $global:LASTEXITCODE = 1; 'Error response from daemon: container is not running'; return }
+        # Text of the real state file, 12/12 03:08:53 -> 08:56:05 (174 probes): the loop began between the two inspects.
+        if ($script:Docker -eq 'restarting-text') { $global:LASTEXITCODE = 1; 'docker.exe : Error response from daemon: Container 476929e07ddb is restarting, wait until the container is running'; return }
         $global:LASTEXITCODE = 0
         if ($a -match 'wc -l') { $script:Coll } elseif ($a -match 'df ') { if ($script:Docker -eq 'drift-device') { '/dev/sde' } else { '/dev/sdd' } }
     }
@@ -141,11 +159,30 @@ $cases = @(
     @{ Id = 'K10'; mode = 'healthy'; docker = 'healthy'; coll = '118'; prev = 0; prevStatus = 'PAUSED_BACKUP'; exit = 0; trig = 0; status = 'OK'; reprise = 1; note = 'marqueur retire apres une pause : REPRISE journalisee une fois' },
     @{ Id = 'K11'; mode = 'unmounted'; docker = 'healthy'; coll = '118'; prev = 0; prevStatus = 'PAUSED_BACKUP'; exit = 6; trig = 0; status = 'PAUSED_BACKUP'; marker = 'fake'; age = 30; proc = 'ps-before'; calls0 = $true; pause = 0; note = 'pause deja en cours : aucune nouvelle ligne PAUSE (une ligne par transition)' },
     @{ Id = 'K12'; mode = 'healthy'; docker = 'healthy'; coll = '118'; prev = 2; exit = 6; trig = 0; status = 'PAUSED_BACKUP'; marker = 'fake'; age = 1; proc = 'ps-before'; calls0 = $true; pause = 1; streak = 2; note = 'la pause conserve la serie de sondes aveugles (2), sans l incrementer' },
-    @{ Id = 'K13'; mode = 'unmounted'; docker = 'healthy'; coll = '118'; prev = 0; exit = 1; trig = 1; marker = 'fake'; age = 1; proc = 'none'; orphan = $false; seenPre = $true; ignored = 0; note = 'marqueur perime deja signale : pas de seconde ligne IGNORE' }
+    @{ Id = 'K13'; mode = 'unmounted'; docker = 'healthy'; coll = '118'; prev = 0; exit = 1; trig = 1; marker = 'fake'; age = 1; proc = 'none'; orphan = $false; seenPre = $true; ignored = 0; note = 'marqueur perime deja signale : pas de seconde ligne IGNORE' },
+    # --- panne du 12/12/2026 (D2) : conteneur en boucle de redemarrage = preuve Docker positive, plus un etat inconnu ---
+    @{ Id = 'R1'; mode = 'healthy'; docker = 'restarting'; coll = ''; prev = 0; exit = 9; trig = 1; esc = 0; status = 'CONTAINER_RESTARTING'; streak = 1; ev = @('id=906 type=WARNING'); note = 'State.Restarting=true => code 9 + remediation des la 1re sonde (12/12 : 174 PROBE_ERROR, 0 remediation)' },
+    @{ Id = 'R2'; mode = 'healthy'; docker = 'restarting'; coll = ''; prev = 1; exit = 9; trig = 1; esc = 0; status = 'CONTAINER_RESTARTING'; streak = 2; ev = @('id=906 type=WARNING'); note = '2e sonde consecutive en boucle : serie 2, pas d ESCALADE' },
+    @{ Id = 'R3'; mode = 'healthy'; docker = 'restarting'; coll = ''; prev = 2; exit = 9; trig = 1; esc = 1; status = 'CONTAINER_RESTARTING'; streak = 3; ev = @('id=906 type=ERROR'); note = '3e sonde consecutive : ESCALADE (la remediation n a pas suffi), evenement 906 ERROR' },
+    @{ Id = 'R4'; mode = 'healthy'; docker = 'restarting'; coll = ''; prev = 9; exit = 9; trig = 1; esc = 0; status = 'CONTAINER_RESTARTING'; streak = 10; ev = @('id=906 type=WARNING'); note = '10e sonde : toujours remediation, ESCALADE une seule fois (au rang exact)' },
+    @{ Id = 'R5'; mode = 'blind'; docker = 'restarting'; coll = ''; prev = 2; exit = 9; trig = 1; esc = 1; status = 'CONTAINER_RESTARTING'; streak = 3; ev = @('id=905 type=WARNING'); note = 'sonde wsl sourde + boucle : la preuve Docker tranche (code 9), l ESCALADE nomme la sonde "mount"' },
+    @{ Id = 'R6'; mode = 'healthy'; docker = 'restarting-text'; coll = ''; prev = 0; exit = 9; trig = 1; esc = 0; status = 'CONTAINER_RESTARTING'; streak = 1; ev = @('id=906 type=WARNING'); note = 'repli : docker exec rend "is restarting" (texte mesure le 12/12) => code 9' },
+    @{ Id = 'R7'; mode = 'blind'; docker = 'restarting'; coll = ''; prev = 0; exit = 9; trig = 1; esc = 0; status = 'CONTAINER_RESTARTING'; streak = 1; ev = @(); note = 'sonde wsl sourde + boucle au 1er rang : remediation quand meme (pas d attente de serie)' },
+    # --- panne du 12/12/2026 (D3) : alias /srv/qdrant-e dans PID-1 (Check 5) ---
+    @{ Id = 'L1'; mode = 'healthy'; docker = 'healthy'; coll = '118'; prev = 0; asrv = 'MISSING'; exit = 7; trig = 1; esc = 0; status = 'ALIAS_PID1_ABSENT'; streak = 1; ev = @('id=907 type=WARNING'); note = 'signature mesuree du 12/12 (ALIAS_MNT=285, ALIAS_SRV=MISSING) => code 7 + remediation des la 1re sonde' },
+    @{ Id = 'L2'; mode = 'healthy'; docker = 'healthy'; coll = '118'; prev = 2; asrv = '0'; exit = 7; trig = 1; esc = 1; status = 'ALIAS_PID1_ABSENT'; streak = 3; ev = @('id=907 type=ERROR'); note = '3e sonde consecutive : ESCALADE, evenement 907 ERROR' },
+    @{ Id = 'L3'; mode = 'healthy'; docker = 'healthy'; coll = '118'; prev = 0; adeaf = $true; exit = 0; trig = 0; status = 'OK_DOCKER_PROOF'; streak = 1; ev = @(); note = 'sonde alias SOURDE : non mesure, la preuve Docker (118) tranche => aucun geste' },
+    @{ Id = 'L4'; mode = 'healthy'; docker = 'healthy'; coll = '118'; prev = 0; amnt = ''; asrv = ''; exit = 0; trig = 0; status = 'OK_DOCKER_PROOF'; streak = 1; ev = @(); note = 'reponse Linux sans lignes ALIAS_* : non mesure => aucun geste' },
+    @{ Id = 'L5'; mode = 'healthy'; docker = 'healthy'; coll = '118'; prev = 0; asrv = '7'; exit = 7; trig = 1; esc = 0; status = 'ALIAS_PID1_ABSENT'; streak = 1; ev = @('id=907 type=WARNING'); note = 'ALIAS_SRV=7 (sentinel lu != 285) : preuve negative, code 7' },
+    @{ Id = 'L6'; mode = 'healthy'; docker = 'healthy'; coll = '118'; prev = 0; amnt = 'MISSING'; asrv = '285'; exit = 0; trig = 0; status = 'OK_DOCKER_PROOF'; streak = 1; ev = @(); note = 'controle ALIAS_MNT=MISSING : mesure douteuse => non mesure, aucun geste' }
 )
 
 foreach ($c in $cases) {
     $script:Mode = $c.mode; $script:Docker = $c.docker; $script:Coll = $c.coll
+    # D3 : Check 5 (alias PID-1) -- valeurs par defaut saines, surchargees par le cas ('' = ligne vide).
+    $script:AliasMnt = '285'; $script:AliasSrv = '285'; $script:AliasDeaf = [bool]$c.adeaf
+    if ($null -ne $c.amnt) { $script:AliasMnt = [string]$c.amnt }
+    if ($null -ne $c.asrv) { $script:AliasSrv = [string]$c.asrv }
     $script:Blind = $blindRaw
     $script:Logs = @(); $script:Triggers = @(); $script:Events = @(); $script:State = $null
     $script:WslCalls = 0; $script:DockerCalls = 0; $script:CimCalls = 0
@@ -214,9 +251,51 @@ foreach ($c in $cases) {
     # Anti-vacuity: a case that resumes the probes must really have called wsl.exe.
     if (-not $c.calls0 -and $rc -ne 6 -and $script:WslCalls -eq 0) { $ok = $false }
     if ($null -ne $c.streak -and -not ($script:State -and $script:State.data['probe_error_streak'] -eq $c.streak)) { $ok = $false }
-    Write-Host ("[{0,-3}] exit={1,3} triggers={2} escalade={3} wsl={4} docker={5} pause={6} reprise={7} ignore={8} -> {9} ({10})" -f $c.Id, $rc, $script:Triggers.Count, $esc, $script:WslCalls, $script:DockerCalls, $nPause, $nReprise, $nIgnored, $(if ($ok) { 'PASS' } else { 'FAIL' }), $c.note)
+    # D2 : the Windows events of a case, in order (an escalation is an ERROR event, a plain notice a WARNING).
+    if ($null -ne $c.ev -and ((@($script:Events) -join ';') -ne (@($c.ev) -join ';'))) { $ok = $false }
+    $shownStatus = ''; if ($script:State) { $shownStatus = $script:State.status }
+    Write-Host ("[{0,-3}] exit={1,3} status={2} triggers={3} escalade={4} wsl={5} docker={6} pause={7} reprise={8} ignore={9} -> {10} ({11})" -f $c.Id, $rc, $shownStatus, $script:Triggers.Count, $esc, $script:WslCalls, $script:DockerCalls, $nPause, $nReprise, $nIgnored, $(if ($ok) { 'PASS' } else { 'FAIL' }), $c.note)
     if (-not $ok) { $fail++; $script:Logs | Select-Object -Last 8 | ForEach-Object { Write-Host "      $_" } }
-    else { $script:Logs | Where-Object { $_ -match 'PROBE_ERROR|OK:|DRIFT|container|Docker prouve|PAUSE|REPRISE|IGNORE' } | ForEach-Object { Write-Host "      $_" } }
+    else { $script:Logs | Where-Object { $_ -match 'PROBE_ERROR|OK:|DRIFT|container|CONTAINER_RESTARTING|ALIAS_PID1_ABSENT|Docker prouve|PAUSE|REPRISE|IGNORE' } | ForEach-Object { Write-Host "      $_" } }
+}
+# --- REAL TryRemediate (D3) : eligible codes (1-4, 7, 9) + cooldown, from the text captured above ---
+# schtasks.exe is a fake, Log a recorder, and the cooldown/log files live in the selftest state dir.
+& {
+    $Remediate = $true
+    $RemediationTask = 'Mount-Qdrant-VHDX'
+    $CooldownMinutes = 15
+    $cooldownFile = Join-Path $stateDir 'remediation-cooldown.json'
+    $remediationLog = Join-Path $stateDir 'verify-remediation.log'
+    $script:RLogs = @(); $script:SchTasks = 0
+    function Log { param($msg, $lvl = 'INFO') $script:RLogs += "[$lvl] $msg" }
+    function schtasks.exe { $script:SchTasks++; $global:LASTEXITCODE = 0; 'SUCCESS: Attempted to run the scheduled task "Mount-Qdrant-VHDX".' }
+    . ([ScriptBlock]::Create($removed['TryRemediate']))
+    $tcases = @(
+        @{ Code = 1; Exp = 1 }, @{ Code = 2; Exp = 1 }, @{ Code = 3; Exp = 1 }, @{ Code = 4; Exp = 1 },
+        @{ Code = 7; Exp = 1 }, @{ Code = 9; Exp = 1 },
+        @{ Code = 0; Exp = 0 }, @{ Code = 5; Exp = 0 }, @{ Code = 6; Exp = 0 }, @{ Code = 8; Exp = 0 }, @{ Code = 10; Exp = 0 }, @{ Code = 11; Exp = 0 }
+    )
+    foreach ($t in $tcases) {
+        if (Test-Path $cooldownFile) { Remove-Item $cooldownFile -Force }
+        $script:SchTasks = 0; $script:RLogs = @()
+        TryRemediate -ExitCode $t.Code -Status 'SELFTEST'
+        $ok = ($script:SchTasks -eq $t.Exp)
+        if ($t.Exp -eq 1 -and -not (($script:RLogs -join ' ') -match 'REMEDIATE: declenche')) { $ok = $false }
+        if ($t.Exp -eq 0 -and -not (($script:RLogs -join ' ') -match 'hors range remediate')) { $ok = $false }
+        Write-Host ("[9] TryRemediate reel code={0,-2} schtasks={1} -> {2} ({3})" -f $t.Code, $script:SchTasks, $(if ($ok) { 'PASS' } else { 'FAIL' }), $(if ($t.Exp -eq 1) { 'eligible' } else { 'hors range' }))
+        if (-not $ok) { $script:fail++; $script:RLogs | ForEach-Object { Write-Host "      $_" } }
+    }
+    # cooldown : a second eligible call inside the window must NOT re-trigger
+    if (Test-Path $cooldownFile) { Remove-Item $cooldownFile -Force }
+    $script:SchTasks = 0; $script:RLogs = @()
+    TryRemediate -ExitCode 7 -Status 'ALIAS_PID1_ABSENT'
+    $first = $script:SchTasks
+    $script:SchTasks = 0; $script:RLogs = @()
+    TryRemediate -ExitCode 7 -Status 'ALIAS_PID1_ABSENT'
+    $ok = ($first -eq 1) -and ($script:SchTasks -eq 0) -and (($script:RLogs -join ' ') -match 'Cooldown actif')
+    Write-Host ("[9] cooldown : 1er appel schtasks={0}, 2e appel schtasks={1} -> {2}" -f $first, $script:SchTasks, $(if ($ok) { 'PASS' } else { 'FAIL' }))
+    if (-not $ok) { $script:fail++ }
+    foreach ($f in $cooldownFile, $remediationLog) { if (Test-Path $f) { Remove-Item $f -Force } }
 }
 if (Test-Path $markerFile) { Remove-Item $markerFile -Force }
 if (Test-Path $seenFile) { Remove-Item $seenFile -Force }
