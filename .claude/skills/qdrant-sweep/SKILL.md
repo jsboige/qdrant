@@ -45,7 +45,7 @@ MSYS_NO_PATHCONV=1 wsl -u root -- nsenter -t 1 -m -- bash -c 'mountpoint -q /srv
 MSYS_NO_PATHCONV=1 wsl -u root -- bash /mnt/d/qdrant/myia_qdrant/scripts/monitoring/probe_srv_alias.sh
 ```
 
-Attendu : `proxy-alias-ok:pid=<pid> sentinel=285`. Les deux autres issues ne veulent **pas** la même chose (mesuré 12/12) :
+Attendu : `proxy-alias-ok:pid=<pid> sentinel=285`. Les autres issues ne veulent **pas** la même chose (mesuré 12/12) :
 
 - `proxy-alias-DEAD` = l'agent est vivant, l'alias est mort dans le ns du proxy → le réparer **dans ce ns** (même bind, mais `nsenter -t <pid proxy> -m -- mount --bind /mnt/qdrant-e /srv/qdrant-e; mount --make-shared /srv/qdrant-e`). Le script de montage le fait désormais tout seul (PR #16) — `Mount-Qdrant-VHDX` suffit — mais la réparation à la main reste possible.
 - `NO-PROXY-NS-FOUND` = **l'agent « distro » de Docker Desktop dans Ubuntu est MORT** (`docker-desktop-user-distro proxy`, comm tronqué `docker-desktop-`) — **pas l'alias** : il n'y a plus de ns où réparer, et `Mount-Qdrant-VHDX` ne rend rien. Docker Desktop ne le surveille pas et ne le relance pas (12/12 : SIGTERM d'`earlyoom` à 17:23:24Z, trouvé par deux lanes, aucune sonde). **Lire avant tout geste**, sous `MSYS_NO_PATHCONV=1` (sans ce préfixe Git Bash réécrit `/qdrant/...` en `C:/Program Files/Git/qdrant/...` et la sonde échoue à tort — remesuré 13/12) :
@@ -56,6 +56,7 @@ Attendu : `proxy-alias-ok:pid=<pid> sentinel=285`. Les deux autres issues ne veu
   ```
 
   puis chercher `docker-desktop-` dans le journal `earlyoom`. **Ce que l'agent mort casse (mesuré 12/12)** : les shims de bind disparaissent du mountinfo de PID-1, et toute **création** de conteneur à bind Ubuntu échoue (`Post "http://ipc/add-mount": … connect: connection refused`) ; les conteneurs déjà en marche ne sont pas affectés. Un **redémarrage** de conteneur monterait alors un répertoire **vide** — **déduit** du mécanisme des shims, non reproduit ; pour Qdrant la porte sentinelle refuse (fail-closed). **La relance manuelle de l'agent** (ligne exacte lue dans `com.docker.backend.exe.log`, annoncée avant le geste) rétablit alias et shims mais **pas la création** (`invalid cross distro token`) : seul Docker Desktop relançant SON agent la rend — 12/12 22:39Z, redémarrage du moteur (geste du user), qui redémarre tous les conteneurs. ⇒ **décision du propriétaire, jamais un geste de sweep** : la lane poste la preuve et la demande.
+- `NOT-MEASURED-NEED-ROOT` (exit 3) = la sonde n'a **pas** tourné en root (`nsenter` refusé) : **rien n'est mesuré**, ce n'est ni un alias sain ni un alias mort — relancer avec `wsl -u root --` (D6, 19/12 : avant, hors root la sonde rendait un faux `proxy-alias-DEAD` + `NO-PROXY-NS-FOUND`).
 
 ⚠ Ne PAS essayer la variante inline à base de `for f in /proc/[0-9]*/comm` dans l'argument de `wsl.exe` : mesuré, elle renvoie une sortie VIDE (le parseur d'argv de Windows dégrade le script passé en `-c`). Passer par le script fichier ci-dessus — c'est la forme vérifiée.
 

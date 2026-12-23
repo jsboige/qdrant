@@ -8,12 +8,26 @@
 # namespace, so PID-1 propagation does not reach it: the alias can be alive in
 # PID-1 (sentinel 285) and dead in the proxy (pointing at a stale rootfs dir).
 #
-# Run from the Windows side:
+# Run from the Windows side (root is REQUIRED: nsenter needs setns):
 #   MSYS_NO_PATHCONV=1 wsl -u root -- bash /mnt/d/qdrant/myia_qdrant/scripts/monitoring/probe_srv_alias.sh
 #
-# Expected output: one line per docker-desktop-* proxy process, each "285".
-# Any other value (or no line) = the alias is dead in the proxy namespace.
+# Verdicts (one line each):
+#   proxy-alias-ok:pid=<pid> sentinel=285     the alias resolves inside the proxy ns
+#   proxy-alias-DEAD:pid=<pid> sentinel='<sz>' (expected 285)   it does not
+#   NO-PROXY-NS-FOUND ...                     no docker-desktop-* process matched
+#   NOT-MEASURED-NEED-ROOT (uid=<n> ...)      NOT run as root (exit 3): nsenter cannot
+#                                             enter the proxy ns, NOTHING was measured
+#
+# D6 (outage of 12/12/2026): without root, nsenter fails ("Operation not
+# permitted") for every pid, the stat comes back empty and the old script printed
+# proxy-alias-DEAD + NO-PROXY-NS-FOUND -- a FALSE "alias dead" verdict on a
+# healthy alias. Non-root is a measurement failure, not a finding: distinct
+# verdict, exit 3, and no DEAD / NO-PROXY line at all.
 set -u
+if [ "$(id -u)" != "0" ]; then
+  echo "NOT-MEASURED-NEED-ROOT (uid=$(id -u) : nsenter ne peut pas entrer dans le ns du proxy ; relancer avec wsl -u root --)"
+  exit 3
+fi
 expected=285
 found=0
 for f in /proc/[0-9]*/comm; do
