@@ -103,6 +103,18 @@ param(
     # 28 800 s (8 h) leaves ~1 h 55 of margin over that measurement; a build that outlasts even
     # that is still recovered by the REUSE path (name-date match), as on 2026-12-03.
     [int]$CreateTimeoutSec = 28800,
+    # Wait after a CLIENT timeout on that call (2026-12-21). Measured that morning: the 01:17Z run
+    # gave up at 28 800 s (09:17:10Z, FATAL) while the engine wrote the archive until 12:01:32Z and
+    # then checksummed it; GET .../snapshots lists only FINALIZED snapshots, so the artifact stayed
+    # invisible and the fan-out waited for a manual relaunch. The run now re-lists the collection
+    # every -CreatePollSec until the artifact of THAT call appears or -CreateWaitSec elapses
+    # (3 h 43 to 5 h 18 were needed on 2026-12-21 after the 09:17:10Z timeout). The schtask stops
+    # its run at 24 h (ExecutionTimeLimit P1D): the wait never eats the upload's share of that
+    # budget — it is capped at -RunBudgetSec minus the run's age (14 h leaves 10 h = the longest
+    # upload measured, 9 h 44 on 2026-12-20). 0 disables the wait (old behaviour: FATAL at once).
+    [int]$CreateWaitSec  = 21600,
+    [int]$CreatePollSec  = 300,
+    [int]$RunBudgetSec   = 50400,
     # Retention: user ruling 2026-11-17 (GO via Maintenance) = keep 1 offsite copy, with Q29
     # doctrine: the predecessor is deleted ONLY after the new copy is verified server-side.
     # At 03:17 today's copy is still uploading (DriveFS lags hours) -> offsite deletion is
@@ -122,6 +134,9 @@ $ErrorActionPreference = 'Stop'
 # INTERACTIVE console (measured 0.68 MB/s vs ~55 MB/s hidden; disk/CPU exonerated by dd/docker
 # stats). The schtask VBS launcher is hidden so it never paid this cost; manual console runs did.
 $ProgressPreference = 'SilentlyContinue'
+# Run age = time since this line (2026-12-21): bounds the wait after a client timeout on the
+# snapshot-creation POST against the schtask's 24 h ExecutionTimeLimit (see Wait-SnapshotAfterClientTimeout).
+$runStartUtc = (Get-Date).ToUniversalTime()
 
 # ========== RESOLVE INPUTS ==========
 
@@ -173,6 +188,70 @@ function Get-DriveSpace {
     param([string]$Path)
     $drv = New-Object System.IO.DriveInfo([System.IO.Path]::GetPathRoot($Path))
     return @{ Free = [int64]$drv.AvailableFreeSpace; Total = [int64]$drv.TotalSize }
+}
+
+# After the snapshot-creation POST timed out ON THE CLIENT, poll the listing until the artifact of
+# THAT call is finalised (2026-12-21). The API only lists FINALIZED snapshots, and the engine goes on
+# writing and then checksumming the archive after the client gave up, so the question "is it done?"
+# is answered by GET .../snapshots: this returns the snapshot description once an artifact that was
+# ABSENT before the call and whose name carries a build time >= the call start is listed — the same
+# filter as the catch body of the POST. Returns $null when the server answered with an HTTP status
+# (500 included: the build is over), when the error is not a client timeout, when the wait is
+# disabled or its budget is used up, or when nothing was listed in time: the caller keeps its FATAL
+# and the REUSE path catches the artifact on the next run.
+function Wait-SnapshotAfterClientTimeout {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][object]$ErrorRecord,
+        [Parameter(Mandatory = $true)][string]$PostErr,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$BeforeNames,
+        [Parameter(Mandatory = $true)][datetime]$PostStartedUtc,
+        [Parameter(Mandatory = $true)][datetime]$RunStartUtc,
+        [Parameter(Mandatory = $true)][string]$QdrantUrl,
+        [Parameter(Mandatory = $true)][hashtable]$Headers,
+        [Parameter(Mandatory = $true)][string]$Collection,
+        [int]$CreateTimeoutSec = 28800,
+        [int]$CreateWaitSec   = 21600,
+        [int]$CreatePollSec   = 300,
+        [int]$RunBudgetSec    = 50400
+    )
+    $now = (Get-Date).ToUniversalTime()
+    # The server answered with an HTTP status: the build is over, there is nothing to wait for.
+    $ex = $ErrorRecord.Exception
+    if ($ex -and $ex.PSObject.Properties['Response'] -and $ex.Response) { return $null }
+    # A client timeout: the message says so (English or French .NET wording) or the clock reached
+    # -CreateTimeoutSec without an HTTP answer.
+    $postElapsed = ($now - $PostStartedUtc).TotalSeconds
+    $timedOut = ($PostErr -match '(?i)timed?\s?out|cancell?ed|elapsing|expir|annul') -or ($postElapsed -ge ($CreateTimeoutSec - 30))
+    if (-not $timedOut -or $CreateWaitSec -le 0) { return $null }
+    # Never eat the upload's share of the schtask's 24 h (ExecutionTimeLimit P1D, read 2026-12-21).
+    $runAge = ($now - $RunStartUtc).TotalSeconds
+    $waitSec = [math]::Min($CreateWaitSec, $RunBudgetSec - $runAge)
+    if ($waitSec -le 0) {
+        $null = Write-Log "POST create snapshot: client gave up after $([int]$postElapsed) s, the snapshot is not listed, and the run has no budget left to wait ($([int]$runAge) s of $RunBudgetSec s)" 'WARN'
+        return $null
+    }
+    $null = Write-Log "POST create snapshot: client gave up after $([int]$postElapsed) s and the snapshot is not listed yet — the engine may still be writing or checksumming the archive; polling the listing every $CreatePollSec s for up to $([int]$waitSec) s" 'WARN'
+    $waitUntil = $now.AddSeconds($waitSec)
+    while ((Get-Date).ToUniversalTime() -lt $waitUntil) {
+        Start-Sleep -Seconds $CreatePollSec
+        $stored = $null
+        try {
+            $afterList = Invoke-RestMethod -Uri "$QdrantUrl/collections/$Collection/snapshots" -Headers $Headers -Method Get -TimeoutSec 60
+            $stored = @($afterList.result) | Where-Object {
+                $n = "$($_.name)"
+                ($BeforeNames -notcontains $n) -and ($n -match '-(\d{4}-\d\d-\d\d-\d\d-\d\d-\d\d)(?:-\d+)?\.snapshot$') -and
+                    ([datetime]::SpecifyKind([datetime]::ParseExact($Matches[1], 'yyyy-MM-dd-HH-mm-ss', [Globalization.CultureInfo]::InvariantCulture), 'Utc') -ge $PostStartedUtc)
+            } | Sort-Object -Property name -Descending | Select-Object -First 1
+        } catch { $stored = $null }
+        if ($stored) {
+            $null = Write-Log "POST create snapshot timed out on the client BUT the server finished the snapshot — using it: name=$($stored.name) serverSize=$($stored.size) (POST error: $PostErr)" 'WARN'
+            return [pscustomobject]@{ result = $stored }
+        }
+        $null = Write-Log "snapshot not listed yet — waited $([int]((Get-Date).ToUniversalTime() - $now).TotalSeconds) s of $([int]$waitSec) s" 'INFO'
+    }
+    $null = Write-Log "POST create snapshot: still not listed after $([int]$waitSec) s of waiting — giving up (the REUSE path picks the artifact up on the next run)" 'WARN'
+    return $null
 }
 
 # Destinations: list of @{ Name; Root } where Root/<date>/ holds the .snapshot files.
@@ -417,8 +496,9 @@ if ($missing.Count -eq 0) {
             # No such file or directory" on the metadata query that follows the final rename. A 500
             # on the POST is therefore no proof of failure. Re-list: a snapshot that was absent
             # before the call and whose name carries the build time of this call IS our artifact
-            # (the API only lists FINALIZED snapshots). Anything else — timeout included, the
-            # build is then still running server-side and the REUSE path catches it later — stays FATAL.
+            # (the API only lists FINALIZED snapshots). Anything else stays FATAL — except a CLIENT
+            # TIMEOUT (2026-12-21): the build is then still running server-side, and the else-branch
+            # waits for the listing instead of dying (the REUSE path remains the fallback).
             $postErr = $_.Exception.Message
             $stored = $null
             try {
@@ -433,7 +513,12 @@ if ($missing.Count -eq 0) {
                 Write-Log "POST create snapshot returned an error BUT the server stored a complete snapshot during the call — using it: name=$($stored.name) serverSize=$($stored.size) (POST error: $postErr)" 'WARN'
                 $createResp = [pscustomobject]@{ result = [pscustomobject]@{ name = $stored.name; size = $stored.size } }
             } else {
-                Write-Log "FATAL: snapshot creation failed: $postErr" 'ERROR'; exit 1
+                # 2026-12-21: a CLIENT timeout is not a failed build — the run waits for the listing
+                # (Wait-SnapshotAfterClientTimeout) instead of dying while the engine is still busy.
+                # Every other error, and a wait that found nothing, still end here: FATAL, and the
+                # REUSE path catches the artifact on the next run.
+                $createResp = Wait-SnapshotAfterClientTimeout -ErrorRecord $_ -PostErr $postErr -BeforeNames $beforeNames -PostStartedUtc $postStartedUtc -RunStartUtc $runStartUtc -QdrantUrl $QdrantUrl -Headers $headers -Collection $Collection -CreateTimeoutSec $CreateTimeoutSec -CreateWaitSec $CreateWaitSec -CreatePollSec $CreatePollSec -RunBudgetSec $RunBudgetSec
+                if ($null -eq $createResp) { Write-Log "FATAL: snapshot creation failed: $postErr" 'ERROR'; exit 1 }
             }
         }
         $snapName = $createResp.result.name
