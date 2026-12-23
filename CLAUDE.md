@@ -94,8 +94,13 @@ curl http://localhost:6335/healthz   # Students
 # exists (one-time consent, `docs/gdrive-permanent-delete-setup.md`), the retention leg calls
 # `utilities/gdrive_user_delete.ps1` — Drive API `files.delete` with user credentials = permanent, NO trash;
 # `qdrant_snapshot_backup.ps1` logs `deleted PERMANENTLY`. Without the token: legacy DriveFS→TRASH + WARN
-# (empty Drive trash when quota pinches). Trash purge of existing `*snapshot*` items: surgical
-# `-PurgeTrashSnapshots [-Execute]` (lists first; NEVER global emptyTrash — the trash isn't ours alone).
+# (empty Drive trash when quota pinches). Trash purge of existing `*snapshot*` items: surgical — **since 2026-12-13 only this lane's snapshots**
+# (`<collection>-<shard>-<date>-<n>.snapshot[.checksum]`; anything else in the trash whose name contains `snapshot` is counted as `IGNORED:` and never
+# touched; guard > 10 ⇒ `exit 5`): `utilities/gdrive_user_delete.ps1 -PurgeTrashSnapshots [-Execute]` (lists first; NEVER global emptyTrash — the trash isn't ours alone).
+# Measured 2026-12-13: the broad listing returned 28 items, **26 of them other lanes' files** (`dashboard-snapshot.json` ×19, `tier-rank-snapshot-*.md` ×5,
+# `snapshot_site_state.php`, `snapshot_before_upgrade.json`) — `-Execute` would have deleted them permanently; the two Qdrant leftovers (14/11, 17/11) are
+# 326.6 GiB of the 373.8 GiB trash while the Drive account sits at 90.33 % (read with `about?storageQuota` as the user). Regression net:
+# `myia_qdrant/scripts/test/gdrive_user_delete.selftest.ps1` (real blocks, one child process per case — 32 checks under PS 5.1 AND 7).
 # **OFFSITE = DIRECT Drive API upload** (`utilities/gdrive_user_upload.ps1`, resumable 64 MiB chunks, idempotent by
 # size, NO G: transit). **The Drive access token lives `expires_in = 3599 s` and a 277 GB upload takes ~9 h**: the
 # chunks ride the pre-authenticated resumable session URI, but the FINAL server-side listing used the start token
