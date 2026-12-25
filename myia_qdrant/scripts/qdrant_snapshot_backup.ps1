@@ -43,6 +43,11 @@
 .PARAMETER SharedPath
     GDrive offsite root. Default $env:ROOSYNC_SHARED_PATH. Pass '-' to skip the offsite leg.
 
+.PARAMETER RetentionRefMaxAgeHours
+    Evening pass (-RetentionOnly) only: maximum age, counted from the local midnight of its date,
+    of the newest DELIVERED copy the pass may verify and keep. Default 36 (since 2026-12-25 the
+    day's copy lands after the last sweep of the day, so "a dir named today" could never pass).
+
 .NOTES
     API key read from myia_qdrant/.env.production (QDRANT__SERVICE__API_KEY). Never printed.
     Sister restore: qdrant_snapshot_restore.ps1
@@ -126,6 +131,15 @@ param(
     # server-side, then permanently delete the predecessors). Exits 0 with a marker if
     # today's backup is absent anywhere (fail-safe: nothing deleted).
     [switch]$RetentionOnly,
+    # Evening pass: age bound of the copy the pass is allowed to verify and keep.
+    # The day's copy now arrives AFTER the last sweep of the day (measured 2026-12-24:
+    # UPLOAD_DONE 21:52Z = 22:52 local, last sweep 19:17 local) and the calendar date has
+    # rolled over by the next sweep (01:17 local): the old "a dir named TODAY" requirement
+    # could not be met at ANY sweep time since 2026-12-21. The pass now targets the newest
+    # DELIVERED copy whose age (from the local midnight of its date) stays under this bound
+    # — 36 h accepts the 01:17 and 07:17 local sweeps of the next day. A stale delivery
+    # (2 days or more) is REFUSED: nothing deleted.
+    [int]$RetentionRefMaxAgeHours = 36,
     [string]$LogDir      = ''
 )
 
@@ -327,6 +341,64 @@ try {
     Write-Log "Orphan cleanup: $orphDeleted deleted of $(@($orphList.result).Count) server-side snapshot(s) (cutoff 48h)"
 } catch { Write-Log "WARN: orphan cleanup list failed (non-fatal): $($_.Exception.Message)" 'WARN' }
 
+# ========== EVENING-PASS REFERENCE DATE (2026-12-25) ==========
+# The evening pass (-RetentionOnly) used to require a destination dir named TODAY. Since the
+# collection grew, the day's copy now arrives AFTER the last sweep of the day (measured
+# 2026-12-24: UPLOAD_DONE 21:52Z = 22:52 local, while the last sweep is 19:17 local) and the
+# calendar date has rolled over by the next sweep (01:17 local): the pass could not succeed at ANY
+# sweep time since 2026-12-21 (12 days, 10 copies pending rotation).
+# The pass now targets the newest DELIVERED copy (a day dir that really holds a .snapshot file)
+# whose age stays within -RetentionRefMaxAgeHours. The SA GATE still has to confirm that copy
+# SERVER-SIDE before anything is deleted ("verify the new before deleting the old"), and a copy
+# whose age is out of bound is REFUSED (nothing deleted).
+
+function Get-EveningPassRefDate {
+    # Newest DELIVERED copy (day dir holding a .snapshot file) not older than $MaxAgeHours.
+    # $null when nothing qualifies => the caller deletes nothing (fail-safe).
+    param([object[]]$Destinations, [int]$MaxAgeHours, [datetime]$Now)
+    $best = $null
+    foreach ($d in $Destinations) {
+        if (-not (Test-Path $d.Root)) { continue }
+        $dirs = @(Get-ChildItem -Path $d.Root -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^\d{4}-\d{2}-\d{2}$' } | Sort-Object Name -Descending)
+        foreach ($dir in $dirs) {
+            $file = Get-ChildItem -Path (Join-Path $d.Root $dir.Name) -Filter '*.snapshot' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $file) { continue }          # dir without file: not delivered
+            $age = [math]::Round(($Now - [datetime]::ParseExact($dir.Name, 'yyyy-MM-dd', $null)).TotalHours, 2)
+            if ($age -gt $MaxAgeHours) { break }  # too old: the older ones are older still
+            if ((-not $best) -or ($dir.Name -gt $best)) { $best = $dir.Name }
+            break
+        }
+    }
+    return $best
+}
+# ---- END Get-EveningPassRefDate ----
+
+function Get-RetentionDeleteCandidates {
+    # Evening pass: only the dirs STRICTLY OLDER than the verified reference copy are candidates,
+    # and the reference itself is kept. Nightly pass: every dir outside the keep set.
+    param([object[]]$DayDirs, $Keep, [string]$RefDate, [bool]$EveningPass)
+    if ($EveningPass) {
+        return @($DayDirs | Where-Object { ($_.Name -lt $RefDate) -and (-not $Keep.Contains($_.Name)) })
+    }
+    return @($DayDirs | Where-Object { -not $Keep.Contains($_.Name) })
+}
+# ---- END Get-RetentionDeleteCandidates ----
+
+$refDate = $today
+$eveningPassSkip = $false
+if ($RetentionOnly) {
+    $ref = Get-EveningPassRefDate -Destinations $destinations -MaxAgeHours $RetentionRefMaxAgeHours -Now (Get-Date)
+    if (-not $ref) {
+        Write-Log "EVENING-PASS SKIPPED: no delivered copy within $RetentionRefMaxAgeHours h - nothing deleted (fail-safe)." 'WARN'
+        $eveningPassSkip = $true
+    } else {
+        $refDate = $ref
+        $refAgeHours = [math]::Round(((Get-Date) - [datetime]::ParseExact($refDate, 'yyyy-MM-dd', $null)).TotalHours, 2)
+        Write-Log "EVENING-PASS reference date: $refDate (age $refAgeHours h, bound $RetentionRefMaxAgeHours h)"
+    }
+}
+
 # ========== IDEMPOTENCY (per-destination) ==========
 # Skip server snapshot only if EVERY destination already has today's. If some have it and some
 # don't, copy the existing file to the missing ones (no need to re-snapshot the server).
@@ -334,12 +406,12 @@ try {
 $missing = @()
 $existingTodayPath = $null
 foreach ($d in $destinations) {
-    $dayDir = "$($d.Root)/$today"
+    $dayDir = "$($d.Root)/$refDate"
     $ex = @()
     if (Test-Path $dayDir) { $ex = @(Get-ChildItem -Path $dayDir -Filter '*.snapshot' -File -ErrorAction SilentlyContinue) }
     if ($ex.Count -gt 0) {
         if (-not $existingTodayPath) { $existingTodayPath = $ex[0].FullName }
-        Write-Log "$($d.Name) already has today's snapshot ($($ex[0].Name))"
+        Write-Log "$($d.Name) already has the $refDate snapshot ($($ex[0].Name))"
     } else {
         $missing += $d
     }
@@ -351,14 +423,20 @@ $tmp = $null
 # NO-TRANSIT: true when $tmp is the server-side snapshot file itself (read in place, never a copy).
 $tmpIsServerSide = $false
 
+if ($RetentionOnly -and $eveningPassSkip) {
+    Write-Log 'EVENING-PASS SKIPPED: no fresh delivered copy to verify - nothing deleted (fail-safe).'
+    Write-Log 'Backup done'
+    exit 0
+}
+
 if ($RetentionOnly -and $missing.Count -gt 0) {
-    Write-Log "EVENING-PASS SKIPPED: today's snapshot absent from: $(($missing | ForEach-Object { $_.Name }) -join ', ') — nothing deleted (fail-safe)."
+    Write-Log "EVENING-PASS SKIPPED: the $refDate snapshot absent from: $(($missing | ForEach-Object { $_.Name }) -join ', ') — nothing deleted (fail-safe)."
     Write-Log 'Backup done'
     exit 0
 }
 
 if ($missing.Count -eq 0) {
-    Write-Log "Idempotent: all destinations have today's snapshot."
+    Write-Log "Idempotent: all destinations have the $refDate snapshot."
 } elseif ($existingTodayPath) {
     # Reuse the already-created snapshot; just fan it out to the missing destinations.
     $sourceFile = $existingTodayPath
@@ -781,7 +859,14 @@ foreach ($d in $destinations) {
 
     $dayDirs = Get-ChildItem -Path $root -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\d{4}-\d{2}-\d{2}$' }
     $keep = New-Object System.Collections.Generic.HashSet[string]
-    foreach ($x in ($dayDirs | Sort-Object Name -Descending | Select-Object -First $DailyKeep)) { [void]$keep.Add($x.Name) }
+    if ($RetentionOnly) {
+        # The evening pass keeps the NEWEST DELIVERED copy (the one the SA GATE verifies), not the
+        # newest DIR: the next night's run creates the day's dir while its upload is still in
+        # flight (measured 2026-12-24: dir created ~10:30 local, UPLOAD_DONE 22:52 local).
+        [void]$keep.Add($refDate)
+    } else {
+        foreach ($x in ($dayDirs | Sort-Object Name -Descending | Select-Object -First $DailyKeep)) { [void]$keep.Add($x.Name) }
+    }
     if ($WeeklyKeep -gt 0) {
         $mondays = $dayDirs | Where-Object {
             try { ([DateTime]::ParseExact($_.Name, 'yyyy-MM-dd', $null)).DayOfWeek -eq [DayOfWeek]::Monday } catch { $false }
@@ -799,12 +884,14 @@ foreach ($d in $destinations) {
         $saVerify = Join-Path $PSScriptRoot 'utilities\gdrive_sa_verify.ps1'
         $saKey = Join-Path $PSScriptRoot '..\.gdrive_sa.json'
         if ((Test-Path $saVerify) -and (Test-Path $saKey)) {
-            # Target: evening pass (-RetentionOnly) verifies TODAY's copy (uploaded during the
-            # day, ~16h by 19:45) — that is the Q29 "verify the new before deleting the old"
-            # for keep=1. Nightly pass targets the newest kept dir STRICTLY OLDER than today:
-            # today's local copy is not uploaded yet at 03:17 (DriveFS lags hours).
+            # Target: evening pass (-RetentionOnly) verifies the REFERENCE copy — the newest
+            # delivered one (age bounded by -RetentionRefMaxAgeHours), which since 2026-12-25 is
+            # NOT necessarily the dir named today (the day's copy now lands after the last sweep
+            # of the day). That is the Q29 "verify the new before deleting the old" for keep=1.
+            # Nightly pass targets the newest kept dir STRICTLY OLDER than today:
+            # today's local copy is not uploaded yet at 01:17Z (the upload takes hours).
             if ($RetentionOnly) {
-                $newestKept = $keep | Sort-Object -Descending | Select-Object -First 1
+                $newestKept = $refDate
             } else {
                 $newestKept = $keep | Where-Object { $_ -lt $today } | Sort-Object -Descending | Select-Object -First 1
             }
@@ -836,6 +923,14 @@ foreach ($d in $destinations) {
                 }
             }
         } else {
+            if ($RetentionOnly) {
+                # The evening pass exists to verify the new copy BEFORE deleting the old ones: without
+                # the verifier there is no pass. The key and the OAuth token are gitignored, so a fresh
+                # checkout or a worktree has neither (measured 2026-12-25: a dry-run from a worktree
+                # logged "proceeds WITHOUT server-side confirmation").
+                Write-Log "SA GATE ($($d.Name)): helper or key absent — evening pass SKIPPED (fail-safe: nothing deleted)" 'WARN'
+                continue
+            }
             Write-Log "SA gate: helper or key absent — offsite retention proceeds WITHOUT server-side confirmation" 'WARN'
         }
     }
@@ -856,7 +951,8 @@ foreach ($d in $destinations) {
     }
 
     $deleted = 0
-    foreach ($x in $dayDirs) {
+    $deleteCandidates = @(Get-RetentionDeleteCandidates -DayDirs @($dayDirs) -Keep $keep -RefDate $refDate -EveningPass ([bool]$RetentionOnly))
+    foreach ($x in $deleteCandidates) {
         if (-not $keep.Contains($x.Name)) {
             if ($PSCmdlet.ShouldProcess($x.FullName, 'Remove old snapshot dir')) {
                 if ($permDelete) {
