@@ -24,8 +24,15 @@
           that listing; the negative control reproduces the refusal.
       T8  WAIT AFTER A CLIENT TIMEOUT (2026-12-21): the 01:17Z run died at 28 800 s (FATAL) while the
           engine was still writing the archive. On a client timeout the run now polls the listing
-          until the artifact of THAT call is finalised, within -CreateWaitSec and the run budget; an
-          HTTP answer, another error or an exhausted wait still end FATAL.
+          until the artifact of THAT call is finalised, within -CreateWaitSec and the run budget
+          (3 h 43 to 5 h 18 were needed on 2026-12-21 after the 09:17:10Z timeout). An HTTP answer, another
+          error or an exhausted wait still end FATAL.
+      T9  EVENING-PASS REFERENCE DATE (2026-12-25): the day's copy lands AFTER the last sweep of the day
+          (2026-12-24: UPLOAD_DONE 22:52 local, last sweep 19:17 local) and the calendar date has rolled
+          over by the next sweep -> the old "a dir named TODAY" requirement could not be met at any sweep
+          time. The evening pass now targets the NEWEST DELIVERED copy within -RetentionRefMaxAgeHours;
+          a stale delivery is refused, the SA GATE still verifies the reference server-side, and only
+          the dirs STRICTLY OLDER than it are deletion candidates (nightly rule unchanged).
     Extraction = text between two unique WHOLE lines of the script, so a refactor that moves or
     re-indents a block fails loudly here instead of silently testing stale code.
 
@@ -541,6 +548,96 @@ Assert (($null -eq $r) -and $script:sleeps.Count -eq 0 -and $script:log.Count -e
 Reset-Wait; $script:queue = @(([System.Net.WebException]::new('busy', [System.Net.WebExceptionStatus]::Timeout))); $script:lastListing = $fullListing
 $r = Invoke-Wait $errP7 $msg
 Assert (($null -ne $r) -and ($r.result.name -eq $new) -and $script:sleeps.Count -eq 2) 'm) a failed listing poll does not end the wait'
+
+Write-Host 'T9  EVENING-PASS REFERENCE DATE (2026-12-25: the day''s copy lands after the last sweep of the day)'
+# Measured 2026-12-24: UPLOAD_DONE 21:52Z = 22:52 local while the last sweep is 19:17 local, and the
+# next sweep (01:17 local) finds the calendar date rolled over -> the old "a dir named TODAY"
+# requirement could not be met at ANY sweep time since 2026-12-21 (last rotation 2026-12-11).
+# The evening pass now targets the newest DELIVERED copy within -RetentionRefMaxAgeHours, and only
+# the dirs STRICTLY OLDER than that copy are deletion candidates. Both functions are the REAL code.
+$t9a = Get-Block 'function Get-EveningPassRefDate {' '# ---- END Get-EveningPassRefDate ----'
+$t9b = Get-Block 'function Get-RetentionDeleteCandidates {' '# ---- END Get-RetentionDeleteCandidates ----'
+Assert ($t9a -match '(?s)^function Get-EveningPassRefDate \{.*\}\s*$') 'a) Get-EveningPassRefDate extracted whole'
+Assert ($t9b -match '(?s)^function Get-RetentionDeleteCandidates \{.*\}\s*$') 'a) Get-RetentionDeleteCandidates extracted whole'
+Assert (@($lines | Where-Object { $_ -match 'Get-EveningPassRefDate -Destinations \$destinations -MaxAgeHours \$RetentionRefMaxAgeHours -Now \(Get-Date\)' }).Count -eq 1) 'a) the evening pass computes its reference date once'
+Assert (@($lines | Where-Object { $_ -match '^\s+\$newestKept = \$refDate\s*$' }).Count -eq 1) 'a) the SA GATE of the evening pass targets the reference copy'
+Assert (@($lines | Where-Object { $_ -match 'Get-RetentionDeleteCandidates -DayDirs @\(\$dayDirs\)' }).Count -eq 1) 'a) the deletion loop iterates over the candidates'
+Assert (@($lines | Where-Object { $_ -match 'if \(\$RetentionOnly -and \$eveningPassSkip\) \{' }).Count -eq 1) 'a) a pass without a fresh copy exits before any deletion'
+Assert (@($lines | Where-Object { $_.Trim() -ceq '[int]$RetentionRefMaxAgeHours = 36,' }).Count -eq 1) 'a) parameter declared once (default 36 h)'
+Assert (@($lines | Where-Object { $_ -match 'helper or key absent . evening pass SKIPPED \(fail-safe: nothing deleted\)' }).Count -eq 1) 'a) without the verifier the evening pass is SKIPPED (fail-safe)'
+Assert (@($lines | Where-Object { $_ -match 'SA gate: helper or key absent . offsite retention proceeds WITHOUT server-side confirmation' }).Count -eq 1) 'a) the nightly pass keeps its legacy behaviour without the verifier'
+. ([scriptblock]::Create($t9a))
+. ([scriptblock]::Create($t9b))
+
+$t9root = Join-Path ([System.IO.Path]::GetTempPath()) ('qdrant-refdate-selftest-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+# The offsite root as the 01:17 local sweep of 2026-12-25 sees it: the dir of the day, EMPTY (the
+# nightly has just started; its upload comes ~10 h later), the copy delivered the day before at
+# 22:52 local, an empty residue of a failed night, and two older delivered copies.
+foreach ($day in @('2026-12-25', '2026-12-24', '2026-12-23', '2026-12-21', '2026-12-20')) {
+    New-Item -ItemType Directory -Path (Join-Path $t9root $day) -Force | Out-Null
+}
+foreach ($day in @('2026-12-24', '2026-12-21', '2026-12-20')) {
+    Set-Content -LiteralPath (Join-Path $t9root "$day\c-1-$day-01-17-13-0.snapshot") -Value 'fake' -Encoding utf8
+}
+$dests = @(@{ Name = 'offsite'; Root = $t9root })
+
+# b) the 01:17 local sweep: the newest DELIVERED copy is yesterday's, 25.3 h from its midnight.
+$r = Get-EveningPassRefDate -Destinations $dests -MaxAgeHours 36 -Now ([datetime]'2026-12-25T01:17:00')
+Assert ($r -eq '2026-12-24') "b) 01:17 local -> the copy delivered the day before (got '$r')"
+# c) the 07:17 local sweep still qualifies (31.3 h).
+$r = Get-EveningPassRefDate -Destinations $dests -MaxAgeHours 36 -Now ([datetime]'2026-12-25T07:17:00')
+Assert ($r -eq '2026-12-24') "c) 07:17 local -> same reference (got '$r')"
+# d) the 13:17 local sweep is past the bound (37.3 h): nothing qualifies -> nothing is deleted.
+$r = Get-EveningPassRefDate -Destinations $dests -MaxAgeHours 36 -Now ([datetime]'2026-12-25T13:17:00')
+Assert ($null -eq $r) "d) 13:17 local -> out of bound, refused (got '$r')"
+# e) exactly at the bound is accepted (the test is a strict 'greater than').
+$r = Get-EveningPassRefDate -Destinations $dests -MaxAgeHours 36 -Now ([datetime]'2026-12-25T12:00:00')
+Assert ($r -eq '2026-12-24') "e) exactly 36 h -> accepted (got '$r')"
+# f) the day's dir holding a file (its upload in flight, 13:17 local) is the newest delivered one:
+#    the SA GATE then refuses it server-side (size mismatch) — the refusal is not this function's.
+$inflight = Join-Path $t9root '2026-12-25\c-1-2026-12-25-01-17-13-0.snapshot'
+Set-Content -LiteralPath $inflight -Value 'partial' -Encoding utf8
+$r = Get-EveningPassRefDate -Destinations $dests -MaxAgeHours 36 -Now ([datetime]'2026-12-25T13:17:00')
+Assert ($r -eq '2026-12-25') "f) a file in the day's dir -> that copy is the reference (got '$r')"
+Remove-Item -LiteralPath $inflight -Force
+# g) no delivered copy at all (a root of empty dirs) -> $null; a missing root -> $null, no throw.
+$r = Get-EveningPassRefDate -Destinations @(@{ Name = 'offsite'; Root = (Join-Path $t9root '2026-12-23') }) -MaxAgeHours 36 -Now ([datetime]'2026-12-25T01:17:00')
+Assert ($null -eq $r) "g) empty dirs only -> refused (got '$r')"
+$r = Get-EveningPassRefDate -Destinations @(@{ Name = 'offsite'; Root = 'Z:\absent-root' }) -MaxAgeHours 36 -Now ([datetime]'2026-12-25T01:17:00')
+Assert ($null -eq $r) "g) missing root -> refused, no throw (got '$r')"
+# h) several destinations: the newest delivered copy of ANY of them wins.
+$t9local = Join-Path $t9root 'local-root'
+New-Item -ItemType Directory -Path (Join-Path $t9local '2026-12-19') -Force | Out-Null
+Set-Content -LiteralPath (Join-Path $t9local '2026-12-19\c-1-2026-12-19-01-17-09-5.snapshot') -Value 'fake' -Encoding utf8
+$r = Get-EveningPassRefDate -Destinations @(@{ Name = 'offsite'; Root = $t9root }, @{ Name = 'local'; Root = $t9local }) -MaxAgeHours 36 -Now ([datetime]'2026-12-25T01:17:00')
+Assert ($r -eq '2026-12-24') "h) the newest delivered copy across destinations (got '$r')"
+# i) a stale delivery (the newest copy is 2 days old at 01:17 local) -> refused, older ones neither.
+$stale = Join-Path $t9root 'stale-root'
+New-Item -ItemType Directory -Path (Join-Path $stale '2026-12-22'), (Join-Path $stale '2026-12-20') -Force | Out-Null
+Set-Content -LiteralPath (Join-Path $stale '2026-12-22\c.snapshot'), (Join-Path $stale '2026-12-20\c.snapshot') -Value 'fake' -Encoding utf8
+$r = Get-EveningPassRefDate -Destinations @(@{ Name = 'offsite'; Root = $stale }) -MaxAgeHours 36 -Now ([datetime]'2026-12-25T01:17:00')
+Assert ($null -eq $r) "i) a 2-day-old delivery is refused (got '$r')"
+
+# j) deletion candidates, evening pass: the reference copy AND anything newer are never candidates.
+$t9dirs = @(Get-ChildItem -Path $t9root -Directory | Where-Object { $_.Name -match '^\d{4}-\d{2}-\d{2}$' })
+$keep = New-Object System.Collections.Generic.HashSet[string]
+[void]$keep.Add('2026-12-24')
+$c = @(Get-RetentionDeleteCandidates -DayDirs $t9dirs -Keep $keep -RefDate '2026-12-24' -EveningPass $true)
+$cNames = ((@($c | ForEach-Object { $_.Name }) | Sort-Object) -join ',')
+Assert ($cNames -eq '2026-12-20,2026-12-21,2026-12-23') "j) evening pass -> only the dirs strictly older than the reference (got '$cNames')"
+# k) deletion candidates, nightly pass: unchanged — every dir outside the keep set.
+$keep2 = New-Object System.Collections.Generic.HashSet[string]
+[void]$keep2.Add('2026-12-25')
+$c = @(Get-RetentionDeleteCandidates -DayDirs $t9dirs -Keep $keep2 -RefDate '2026-12-25' -EveningPass $false)
+$cNames = ((@($c | ForEach-Object { $_.Name }) | Sort-Object) -join ',')
+Assert ($cNames -eq '2026-12-20,2026-12-21,2026-12-23,2026-12-24') "k) nightly pass -> every dir outside keep (got '$cNames')"
+# l) a single dir outside the keep set comes back as ONE element (not an unwrapped object).
+$c = @(Get-RetentionDeleteCandidates -DayDirs @($t9dirs | Where-Object { $_.Name -eq '2026-12-20' }) -Keep $keep2 -RefDate '2026-12-25' -EveningPass $false)
+Assert (($c.Count -eq 1) -and ($c[0].Name -eq '2026-12-20')) "l) one dir in, one candidate out (got $($c.Count))"
+
+if ($t9root.StartsWith([System.IO.Path]::GetTempPath()) -and (Test-Path -LiteralPath $t9root)) {
+    Remove-Item -LiteralPath $t9root -Recurse -Force
+}
 
 Write-Host ("{0} checks, {1} failure(s) under PowerShell {2}" -f $script:checks, $script:failures, $PSVersionTable.PSVersion)
 if ($script:failures -gt 0) { exit 1 }
