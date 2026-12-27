@@ -1,7 +1,7 @@
 # DORMANT legacy variant — canonical = docker-compose.students.yml.
 services:
   qdrant_students:
-    image: qdrant/qdrant:v1.20.2  # repinned from 'latest' 2026-11-18 (never float)
+    image: qdrant/qdrant:v1.21.0  # repinned from v1.20.2 2026-12-27 (never float; canonical = docker-compose.students.yml)
     container_name: qdrant_students
     restart: always
     
