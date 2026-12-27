@@ -131,36 +131,56 @@ construction vont dans un segment temporaire partagé ; un verrou de lecture **b
 pendant toute la construction**. Le 26/12 : construction 01:17:13Z → 04:20:20Z (≈ 3 h), cliché
 **396 363 544 064 o** ; envoi direct Drive en vol (73,6 % à 12:25Z, 9,77 MB/s, fin estimée ~15:25Z).
 
-### 2.4 L'écart cumulé, non attribué à ce jour
+### 2.4 L'écart cumulé — **ERRATUM du 27/12 : dépouillé par l'échantillonneur nocturne**
 
-Compteurs du cgroup depuis la création du conteneur (23/12 13:48:16Z → 14:14Z, **2,97 j**) :
-`8:64` (sde) **lus 1 545 Gio, écrits 574 Gio** ; `rios` 49,6 M, `wios` 4,13 M (149 Ko par écriture
-en moyenne) ; `dbytes`/`dios` = 0.
+**Erratum (27/12).** La conclusion d'hier — « une construction de cliché écrit ~160–220 Gio sur le
+disque de données » — est **retirée**. L'échantillonneur `io.stat`/`memory.stat` du cgroup (115
+échantillons, 00:55:01 → 04:43:43Z, pas ~2 min) et le `stat` des 67 227 fichiers de la collection
+montrent que, pendant la construction du cliché du 27/12 (**01:17:05 → 03:35:31Z**, 8 306 s, archive
+401 484 554 752 o), le cgroup a **lu 187,74 GiB (23,15 MiB/s) et écrit 0,595 GiB seulement**
+(30 113 écritures, 20,7 Kio chacune). Les postes nommés : vidage des métadonnées des 600 segments
+au début (1 186 fichiers, 598,2 Mio), rotation WAL à 02:58:07Z (deux fichiers de 537 Mio apparents),
+fin d'indexation d'un seul segment `540302fd…` à 03:34:20–36Z (112 fichiers, 658,3 Mio apparents).
+**Une construction de cliché n'écrit pas 160–220 Gio sur le disque de données : 0,595 GiB mesurés
+par le cgroup.** Détail : `q29_night_sampler_20261227.md`.
 
-| Poste | Écrit | Lu |
-|---|---|---|
-| Cumul cgroup (2,97 j) | **574 Gio** | **1 545 Gio** |
-| Fichiers créés depuis le 23/12 et encore présents | 62,0 Gio (30 205 fichiers) | — |
-| Régime mesuré (~15–40 Gio/jour) × 2,97 j | ~60–90 Gio | ~60–90 Gio |
-| 3 constructions de cliché | — | ≈ 3 × 400 Gio ≈ 1 200 Gio *(cohérent avec le résidu lu)* |
-| **Résidu écrit** | **≈ 480–510 Gio, soit ~160–170 Gio par construction** | résidu lu ≈ 230 Gio |
+Ce qui reste vrai des chiffres d'hier : le **cumul cgroup** (2,97 j : 1 545 Gio lus / 574 Gio écrits)
+et le calcul du résidu écrit (≈ 480–510 Gio). Ce qui change : ce résidu **n'est pas celui du
+conteneur**. Le disque **dispositif** en voit plus que le cgroup :
 
-Recoupement sur la vie **précédente** du conteneur (créé le 22/12 ~13:20Z après le reboot Windows ;
-archive `access_22dec_1320_full.log.gz` = 20 865 o) : relevé du 23/12 04:27Z
-(`.tmp/_23dec_0400/thr_watch2_test.out`) **377,2 Gio lus, 238,0 Gio écrits** — soit, en retirant le
-régime, ≈ 360 Gio lus (une construction de cliché) et **≈ 220 Gio écrits** pendant la même nuit.
-Deux vies, deux fois le même ordre de grandeur : **une construction de cliché écrit ~160–220 Gio sur
-le disque de données**.
+| Compteur | Depuis | Lu | Écrit | Rapport |
+|---|---|---|---|---|
+| Dispositif `sde` (`/proc/diskstats`, boot VM 23/12 13:43:59Z → 27/12 05:07:01Z) | boot | **2 952,40 Go** | **1 132,23 Go** | — |
+| Cgroup `8:64` du conteneur (créé 23/12 13:48:16Z → même instant) | création | **1 898,44 Go** | **651,49 Go** | — |
+| **Dispositif / cgroup** | — | — | — | **1,555 lu · 1,738 écrit** |
+| Cgroup racine (VM, `io.stat` racine 05:10:34Z − conteneur) | boot | ~1 054 Go | **~481 Go** | — |
 
-**Ce que la lecture du code n'explique pas** : l'archive part sur F:, la collection temporaire du
-snapshot aussi, le segment temporaire partagé ne reçoit que les écritures clientes (~0,5 Go en 3 h),
-les optimiseurs sont bloqués. Candidats restants, non mesurés : le `flush_all_up_to(Sync)` de début
-de construction (les 595 segments), les journaux de changements en attente par segment, ou une
-écriture de recopies liée au manifeste. **Instrument armé** : échantillonneur `io.stat`/`memory.stat`
-toutes les 2 min de 00:55Z à ~04:45Z le 27/12 (`q29_night_series.sh`, tâche de fond `bldujy2qg`) ;
-au sweep de 06:17Z, lister en plus les fichiers modifiés entre 01:17Z et 04:40Z pour nommer le
-poste. Tant que ce n'est pas mesuré, le chiffre est **RAPPORTÉ depuis les compteurs**, sa cause est
-**SUPPOSÉE**.
+Seul cgroup enfant > 1 Go sur `8:64` : le conteneur `qdrant_production`. Donc **~481 Go écrits depuis
+le boot sont dans la racine du cgroup (I/O des threads du noyau, non imputés au conteneur)** — c'est
+là qu'il faut Chercher le « résidu écrit ». Au même moment (05:07:01 → 05:09:02Z, 121 s) le
+dispositif servait 441 Mio lus / 503 Mio écrits pendant que le cgroup n'en comptait que 16,2 / 12,8
+Mio (27× et 39×), puis 0 octet jusqu'à 05:10:34Z. **L'échantillonneur ne nomme pas le processus qui
+fait ces I/O : l'observation par thread (12 min, 05:16 → 05:28Z, `q29_vm_io_watch.sh`) est en cours
+au moment de cette mise à jour.**
+
+Deux autres corrections d'instrument :
+
+- **`io.stat` du cgroup a une ligne `8:32` = swap** (`/dev/sdc`, `/proc/swaps` 33 554 432 Ko) :
+  43,10 Go écrits / 31,43 Go lus depuis la création, **4 096 o par I/O exactement** (pages). L'analyse
+  d'hier n'avait lu que `8:64`.
+- **L'archive est un tar épars** (`lib/common/common/src/tar_ext.rs` l. 122,
+  `.tap_mut(|tar| tar.sparse(true))`, v1.20.2 commit `23065a0b`) et `snapshot_files`
+  (`lib/segment/src/segment/snapshot.rs` l. 273+) y ajoute les **fichiers bruts** : donc l'archive
+  ≈ **Σ blocs alloués** (402,50 Go apparents alloués pour 432,46 Go apparents, 67 227 fichiers,
+  600 segments) − WAL 0,92 = **401,58 Go** pour une archive de 401,48 Go (écart 0,1 Go). La moitié
+  des lectures manquante au cgroup (187,74 GiB vus pour ~402 Go de blocs lus) est dans les I/O
+  racine du même disque.
+
+Conséquence pratique : **toute attribution « qui consomme le disque de données » doit lire
+`/proc/diskstats` (dispositif), pas seulement `io.stat` du cgroup** ; les cumuls « régime
+31 GiB/jour écrits / 29 lus » de l'étude sont des minima (dispositif = 1,555× / 1,738× plus).
+Le 26/12 : construction 01:17:13Z → 04:20:20Z (≈ 3 h 03), archive 396 363 544 064 o ; le 27/12 :
+8 254 s (2,29 h), archive 401 484 554 752 o, écrite à **46,39 Mio/s**.
 
 ---
 
