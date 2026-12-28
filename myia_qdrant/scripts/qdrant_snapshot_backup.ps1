@@ -52,9 +52,11 @@
     Number of most recent daily copies kept, per destination. Default 1 (user ruling 2026-11-17).
     Honoured by BOTH passes since 2026-12-28: the nightly pass keeps the DailyKeep newest dirs; the
     evening pass (-RetentionOnly) keeps the verified reference copy plus the DailyKeep - 1 newest
-    DELIVERED copies older than it. Until then the evening pass kept the reference copy alone and
-    ignored this value — measured 2026-12-28: with -DailyKeep 3 the same 13 deletions as with the
-    default, in a path that deletes permanently.
+    CONFIRMED copies older than it (confirmed SERVER-SIDE for the offsite destination, like the
+    reference). Until then the evening pass kept the reference copy alone and ignored this value —
+    measured 2026-12-28: with -DailyKeep 3 the same 13 deletions as with the default, in a path
+    that deletes permanently. A copy the verifier cannot confirm takes no slot and is never deleted;
+    a dir without a .snapshot file is not a copy (offsite: never deleted either).
 
 .NOTES
     API key read from myia_qdrant/.env.production (QDRANT__SERVICE__API_KEY). Never printed.
@@ -338,6 +340,14 @@ try {
         }
         if ($null -eq $ct) { continue }
         if ($ct -lt $orphCutoff) {
+            if ($WhatIfPreference) {
+                # 2026-12-28: a dry-run deletes NOTHING. This block runs before the retention gate,
+                # so every -WhatIf run of the evening pass issued a REAL server-side DELETE here
+                # (measured that day: "0 deleted of 0" on four dry-runs — nothing was listed, so
+                # nothing was lost; the gesture was there all the same).
+                Write-Log "WhatIf: would delete server-side orphan snapshot $($s.name) ($([math]::Round($s.size/1GB,2)) GB, created $($ct.ToString('s'))Z)"
+                continue
+            }
             try {
                 $null = Invoke-RestMethod -Uri "$QdrantUrl/collections/$Collection/snapshots/$($s.name)" -Headers $headers -Method Delete -TimeoutSec 300
                 $orphDeleted++
@@ -385,29 +395,79 @@ function Get-EveningPassRefDate {
 function Get-RetentionDeleteCandidates {
     # Evening pass: only the dirs STRICTLY OLDER than the verified reference copy are candidates,
     # and the reference itself is kept. Nightly pass: every dir outside the keep set.
-    param([object[]]$DayDirs, $Keep, [string]$RefDate, [bool]$EveningPass)
+    # $Protected = copies that could NOT be confirmed (2026-12-28): they are never deleted, and
+    # they do not consume a keep slot either (they are not in $Keep).
+    param([object[]]$DayDirs, $Keep, [string]$RefDate, [bool]$EveningPass, $Protected)
+    $isProtected = { param($n) if ($Protected -and $Protected.Contains($n)) { return $true } return $false }
     if ($EveningPass) {
-        return @($DayDirs | Where-Object { ($_.Name -lt $RefDate) -and (-not $Keep.Contains($_.Name)) })
+        return @($DayDirs | Where-Object { ($_.Name -lt $RefDate) -and (-not $Keep.Contains($_.Name)) -and (-not (& $isProtected $_.Name)) })
     }
-    return @($DayDirs | Where-Object { -not $Keep.Contains($_.Name) })
+    return @($DayDirs | Where-Object { (-not $Keep.Contains($_.Name)) -and (-not (& $isProtected $_.Name)) })
 }
 # ---- END Get-RetentionDeleteCandidates ----
 
+function Get-RetentionCopyConfirmation {
+    # 2026-12-28: a kept copy must be CONFIRMED, not merely PRESENT locally.
+    # For the offsite destination the truth is SERVER-SIDE: the upload is a direct Drive API
+    # call (the G: tree is only a mirror of it), so a local .snapshot file can exist for a night
+    # whose file was never delivered (silent DriveFS failure class, 2026-09-03 / 2026-11-17).
+    # Such a dir must neither take a keep slot (it would push a REAL older copy out) nor be
+    # deleted (it may be the only artifact of that night).
+    # Returns one of three states:
+    #   'nofile'       dir without a .snapshot file: not a copy (residue), deletable, no slot;
+    #   'confirmed'    the copy exists where the destination's truth lives;
+    #   'unconfirmed'  a file is present but its delivery could not be confirmed => protected.
+    # -SaVerifyPath $null => the local destination: the local file IS the copy.
+    param([string]$Root, [string]$DirName, [string]$SaVerifyPath)
+    $file = @(Get-ChildItem -Path "$Root/$DirName" -Filter '*.snapshot' -File -ErrorAction SilentlyContinue | Select-Object -First 1)
+    if ($file.Count -eq 0) { return 'nofile' }
+    if (-not $SaVerifyPath) { return 'confirmed' }
+    try {
+        $out = & powershell.exe -NoProfile -File $SaVerifyPath -SnapshotName $file[0].Name -ExpectedSizeBytes $file[0].Length 2>&1
+        $rc = $LASTEXITCODE
+        foreach ($l in @($out)) { if ($l) { Write-Log "SA gate (keep check $DirName): $l" } }
+        if ($rc -eq 0) { return 'confirmed' }
+        Write-Log "SA gate (keep check $DirName): copy NOT confirmed server-side (rc=$rc) — no keep slot, protected from deletion" 'WARN'
+        return 'unconfirmed'
+    } catch {
+        Write-Log "SA gate (keep check $DirName): verifier invocation failed: $($_.Exception.Message) — no keep slot, protected from deletion" 'WARN'
+        return 'unconfirmed'
+    }
+}
+# ---- END Get-RetentionCopyConfirmation ----
+
 function Get-EveningPassOlderKept {
-    # Evening pass (-RetentionOnly), since 2026-12-28: the DailyKeep - 1 newest DELIVERED copies
+    # Evening pass (-RetentionOnly), since 2026-12-28: the DailyKeep - 1 newest CONFIRMED copies
     # STRICTLY OLDER than the reference date. The pass used to keep the reference copy alone and to
     # ignore -DailyKeep (measured 2026-12-28: the same 13 deletions with -DailyKeep 3 as with the
-    # default). A dir without a .snapshot file (residue of an aborted upload) is not a copy and
-    # never counts. Returns nothing for DailyKeep <= 1, i.e. the historical behaviour.
-    param([object[]]$DayDirs, [string]$RefDate, [int]$DailyKeep)
+    # default). A dir without a .snapshot file (residue of an aborted upload) is not a copy: it
+    # never counts and stays deletable. Returns nothing for DailyKeep <= 1, i.e. the historical
+    # behaviour.
+    # -Verify (scriptblock, optional): the confirmation oracle, called with the dir NAME; it
+    # returns 'confirmed', 'unconfirmed' or 'nofile' (see Get-RetentionCopyConfirmation). Without
+    # it the local presence of a .snapshot file decides (local destination). An UNCONFIRMED dir
+    # takes no slot and is reported in -Unconfirmed (the caller then protects it from deletion);
+    # an oracle that throws counts as unconfirmed (fail-safe).
+    param([object[]]$DayDirs, [string]$RefDate, [int]$DailyKeep, [scriptblock]$Verify, [System.Collections.Generic.List[string]]$Unconfirmed)
     $n = $DailyKeep - 1
     if ($n -le 0) { return }
     $kept = New-Object System.Collections.Generic.List[string]
     foreach ($dir in @($DayDirs | Where-Object { $_.Name -lt $RefDate } | Sort-Object Name -Descending)) {
-        $file = @(Get-ChildItem -Path $dir.FullName -Filter '*.snapshot' -File -ErrorAction SilentlyContinue)
-        if ($file.Count -eq 0) { continue }
-        $kept.Add($dir.Name)
-        if ($kept.Count -ge $n) { break }
+        $state = 'confirmed'
+        if ($Verify) {
+            try { $state = [string](& $Verify $dir.Name) } catch { $state = 'unconfirmed' }
+        } else {
+            $file = @(Get-ChildItem -Path $dir.FullName -Filter '*.snapshot' -File -ErrorAction SilentlyContinue)
+            if ($file.Count -eq 0) { $state = 'nofile' }
+        }
+        if ($state -eq 'confirmed') {
+            $kept.Add($dir.Name)
+            if ($kept.Count -ge $n) { break }
+        } elseif ($state -eq 'unconfirmed') {
+            # NOT 'if ($Unconfirmed)': an EMPTY collection is FALSE in PowerShell — the list would
+            # never be filled (measured 2026-12-28, selftest T11).
+            if ($null -ne $Unconfirmed) { [void]$Unconfirmed.Add($dir.Name) }
+        }
     }
     return $kept.ToArray()
 }
@@ -887,15 +947,37 @@ foreach ($d in $destinations) {
 
     $dayDirs = Get-ChildItem -Path $root -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\d{4}-\d{2}-\d{2}$' }
     $keep = New-Object System.Collections.Generic.HashSet[string]
+    # Copies that could not be confirmed: never deleted, and they do not consume a keep slot.
+    $protected = New-Object System.Collections.Generic.HashSet[string]
+    # SA verifier paths are needed by the keep set (confirmation of every kept copy) and by the
+    # SA GATE below — computed once here (2026-12-28).
+    $saVerify = Join-Path $PSScriptRoot 'utilities\gdrive_sa_verify.ps1'
+    $saKey = Join-Path $PSScriptRoot '..\.gdrive_sa.json'
+    $saAvailable = ((Test-Path $saVerify) -and (Test-Path $saKey))
     if ($RetentionOnly) {
         # The evening pass keeps the NEWEST DELIVERED copy (the one the SA GATE verifies), not the
         # newest DIR: the next night's run creates the day's dir while its upload is still in
         # flight (measured 2026-12-24: dir created ~10:30 local, UPLOAD_DONE 22:52 local).
         [void]$keep.Add($refDate)
-        # 2026-12-28: -DailyKeep is honoured here too — the DailyKeep - 1 newest delivered copies
-        # older than the reference join the keep set (before: silently ignored).
-        foreach ($olderKept in @(Get-EveningPassOlderKept -DayDirs @($dayDirs) -RefDate $refDate -DailyKeep $DailyKeep)) { [void]$keep.Add($olderKept) }
+        # 2026-12-28: -DailyKeep is honoured here too — the DailyKeep - 1 newest CONFIRMED copies
+        # older than the reference join the keep set (before: silently ignored). For the offsite
+        # destination the confirmation is SERVER-SIDE (the upload is a direct Drive API call, the
+        # G: tree is only a mirror): a local file whose delivery cannot be confirmed does not take
+        # a slot and is protected from deletion.
+        # A plain scriptblock on purpose (no GetNewClosure): a module closure does not see the
+        # functions of the script scope; invoked with & it resolves $root, $saVerify and the
+        # function through the ordinary scope chain.
+        $verifyBlock = $null
+        if ($d.Name -eq 'offsite' -and $saAvailable) {
+            $verifyBlock = { param($dirName) Get-RetentionCopyConfirmation -Root $root -DirName $dirName -SaVerifyPath $saVerify }
+        }
+        $unconfirmed = New-Object System.Collections.Generic.List[string]
+        foreach ($olderKept in @(Get-EveningPassOlderKept -DayDirs @($dayDirs) -RefDate $refDate -DailyKeep $DailyKeep -Verify $verifyBlock -Unconfirmed $unconfirmed)) { [void]$keep.Add($olderKept) }
+        foreach ($u in @($unconfirmed)) { [void]$protected.Add($u) }
         Write-Log "EVENING-PASS keep set (DailyKeep=$DailyKeep): $(@($keep | Sort-Object -Descending) -join ', ')"
+        if ($unconfirmed.Count -gt 0) {
+            Write-Log "EVENING-PASS NOT CONFIRMED (no keep slot, never deleted): $(@($unconfirmed) -join ', ')" 'WARN'
+        }
     } else {
         foreach ($x in ($dayDirs | Sort-Object Name -Descending | Select-Object -First $DailyKeep)) { [void]$keep.Add($x.Name) }
     }
@@ -913,9 +995,7 @@ foreach ($d in $destinations) {
     # delete the older cloud copies — the only confirmed-good offsite ones. Fail-safe direction:
     # on ABSENT/divergent/unverifiable, skip offsite retention this run (extra copies kept).
     if ($d.Name -eq 'offsite') {
-        $saVerify = Join-Path $PSScriptRoot 'utilities\gdrive_sa_verify.ps1'
-        $saKey = Join-Path $PSScriptRoot '..\.gdrive_sa.json'
-        if ((Test-Path $saVerify) -and (Test-Path $saKey)) {
+        if ($saAvailable) {
             # Target: evening pass (-RetentionOnly) verifies the REFERENCE copy — the newest
             # delivered one (age bounded by -RetentionRefMaxAgeHours), which since 2026-12-25 is
             # NOT necessarily the dir named today (the day's copy now lands after the last sweep
@@ -983,9 +1063,17 @@ foreach ($d in $destinations) {
     }
 
     $deleted = 0
-    $deleteCandidates = @(Get-RetentionDeleteCandidates -DayDirs @($dayDirs) -Keep $keep -RefDate $refDate -EveningPass ([bool]$RetentionOnly))
+    $deleteCandidates = @(Get-RetentionDeleteCandidates -DayDirs @($dayDirs) -Keep $keep -RefDate $refDate -EveningPass ([bool]$RetentionOnly) -Protected $protected)
     foreach ($x in $deleteCandidates) {
-        if (-not $keep.Contains($x.Name)) {
+        if ((-not $keep.Contains($x.Name)) -and (-not $protected.Contains($x.Name))) {
+            # 2026-12-28: offsite — NO deletion at all for a day dir that holds no local .snapshot
+            # file. The delete is by DATE and irreversible, and a dir still empty in the DriveFS
+            # mirror can be the image of a day folder whose delivered files are not listed yet. A
+            # residue is not a copy (it never takes a keep slot): it is left alone, not deleted.
+            if (($d.Name -eq 'offsite') -and (@(Get-ChildItem -Path $x.FullName -Filter '*.snapshot' -File -ErrorAction SilentlyContinue).Count -eq 0)) {
+                Write-Log "Retention ($($d.Name)) $($x.Name): no snapshot file here — no deletion, left alone (a day whose server state cannot be compared is never deleted)"
+                continue
+            }
             if ($PSCmdlet.ShouldProcess($x.FullName, 'Remove old snapshot dir')) {
                 if ($permDelete) {
                     # Fail-safe STRICT (relect. coord. 17/11) : si l'API echoue (token expire/revogue,
