@@ -172,6 +172,8 @@ Use after any change to Qdrant config, embedding service, or RooSync env.
 Exits non-zero if embedding service down, Qdrant down, dim mismatch, or no results.
 Reads env from `myia_qdrant/.env.production` (`EMBEDDING_API_*`, `QDRANT__SERVICE__API_KEY`).
 
+**Secret headers never travel on a command line (2026-12-28).** On a Windows seat every process can read the command line of every other process without elevation (`Win32_Process.CommandLine`), so `curl -H "api-key: <key>"` hands the key to whatever runs during the request — this e2e did it five times per run, at each sweep, and `scan_collections_config.ps1` twice. The e2e now sources `myia_qdrant/scripts/lib/curl_secret_header.sh` and calls `curl_secret <header-name> <header-value> <curl args…>` (the header reaches curl through STDIN with `--config -`; `-s` is added, the exit status is curl's); the scan script uses `Invoke-RestMethod -Headers` and resolves its default `.env.production` from its own location. **Rule for any new probe:** a secret goes in a header built in-process or through `curl_secret`, never as an argument. Regression net: `bash myia_qdrant/scripts/test/curl_secret_header.selftest.sh` (Windows only; fake keys, local servers — 34 checks: the header is sent, absent from the sampled `curl.exe` command lines while the former form is seen there, the real e2e and the scan script pass against a fake stack, no live script under `myia_qdrant/scripts/` passes a secret header to `curl -H` any more). The archived incident scripts under `myia_qdrant/archive/` still carry the former form: historical records, not to be run.
+
 ## API Authentication
 
 Each instance has its own API key. Keys are stored in env files (never commit them):

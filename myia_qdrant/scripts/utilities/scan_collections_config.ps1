@@ -1,15 +1,24 @@
 # Script de scan des collections Qdrant pour détecter les configurations problématiques
 # Date: 2025-10-13
-# Usage: pwsh -File myia_qdrant/scripts/scan_collections_config.ps1
+# Usage: pwsh -File myia_qdrant/scripts/utilities/scan_collections_config.ps1
+#   -EnvFile <chemin>   (défaut : myia_qdrant/.env.production du dépôt, résolu depuis ce script)
+#   -QdrantUrl <url>    (défaut : http://localhost:6333)
+# L'export JSON (fin de script) s'écrit sous `myia_qdrant/diagnostics/` du RÉPERTOIRE COURANT :
+# lancer depuis la racine du dépôt pour le trouver.
 
 param(
-    [string]$EnvFile = ".env.production",
+    [string]$EnvFile = "",
     [string]$QdrantUrl = "http://localhost:6333"
 )
 
 Write-Host "`n╔════════════════════════════════════════════════════╗" -ForegroundColor Cyan
 Write-Host "║  SCAN DES COLLECTIONS QDRANT - CONFIGURATION       ║" -ForegroundColor Cyan
 Write-Host "╚════════════════════════════════════════════════════╝`n" -ForegroundColor Cyan
+
+# Fichier d'environnement du dépôt par défaut, résolu depuis l'emplacement du script
+# (avant : ".env.production" relatif au répertoire courant — introuvable depuis la racine du dépôt
+# depuis le rangement du 13/10, le script vivant sous scripts/utilities/).
+if (-not $EnvFile) { $EnvFile = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) ".env.production" }
 
 # Récupération de l'API Key
 try {
@@ -23,7 +32,10 @@ try {
 # Liste des collections
 Write-Host "`n▶ Récupération de la liste des collections..." -ForegroundColor Yellow
 try {
-    $response = curl -s -H "api-key: $apiKey" "$QdrantUrl/collections" | ConvertFrom-Json
+    # La clé reste dans ce processus (Invoke-RestMethod) : elle n'est sur la ligne de commande d'aucun
+    # processus. Un `curl -H "api-key: …"` la rend lisible par tout ce qui tourne sur le siège
+    # (Win32_Process.CommandLine, sans élévation).
+    $response = Invoke-RestMethod -Uri "$QdrantUrl/collections" -Headers @{ 'api-key' = $apiKey } -TimeoutSec 30
     $collections = $response.result.collections
     Write-Host "✓ $($collections.name.Count) collections trouvées`n" -ForegroundColor Green
 } catch {
@@ -39,7 +51,7 @@ Write-Host "▶ Analyse des configurations...`n" -ForegroundColor Yellow
 
 foreach ($col in $collections.name) {
     try {
-        $config = curl -s -H "api-key: $apiKey" "$QdrantUrl/collections/$col" 2>$null | ConvertFrom-Json
+        $config = Invoke-RestMethod -Uri "$QdrantUrl/collections/$col" -Headers @{ 'api-key' = $apiKey } -TimeoutSec 30
         
         $indexingThreshold = $config.result.config.optimizer_config.indexing_threshold
         $maxSegmentSize = $config.result.config.optimizer_config.max_segment_size

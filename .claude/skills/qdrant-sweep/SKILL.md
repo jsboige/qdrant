@@ -64,7 +64,7 @@ Attendu : `proxy-alias-ok:pid=<pid> sentinel=285`. Les autres issues ne veulent 
 
 ## 3. Chemin sémantique (mandat user 02/09 — la lane qdrant EST garante du chemin)
 
-a) **Preuve par inférence RÉELLE** — jamais `/health` seul (épisode #9 : /health restait 200 avec l'inférence morte). POST sur `{EMBEDDING_API_BASE_URL}/embeddings` avec Bearer `EMBEDDING_API_KEY` et `model` = `EMBEDDING_MODEL`, tous lus depuis `myia_qdrant/.env.production` sans jamais afficher la clé. Attendu : **dims=2560**.
+a) **Preuve par inférence RÉELLE** — jamais `/health` seul (épisode #9 : /health restait 200 avec l'inférence morte). POST sur `{EMBEDDING_API_BASE_URL}/embeddings` avec Bearer `EMBEDDING_API_KEY` et `model` = `EMBEDDING_MODEL`, tous lus depuis `myia_qdrant/.env.production` sans jamais afficher la clé. Attendu : **dims=2560**. La preuve se fait **par le script** `./myia_qdrant/scripts/test/e2e_semantic_search.sh` — jamais par un `curl` écrit à la main avec la clé en argument : sur un siège Windows la ligne de commande d'un processus se lit sans élévation (depuis le 28/12, `lib/curl_secret_header.sh` passe l'en-tête par STDIN).
 
 b) **KPI** : `roosync_search(action:"semantic", max_results:1, query:"qdrant down semantic broken embedding error")` → `fallback_used` doit être **false**.
 
