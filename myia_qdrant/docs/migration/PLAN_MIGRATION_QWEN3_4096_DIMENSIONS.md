@@ -150,17 +150,20 @@ storage:
 $collectionName = "ma_collection"
 $backupPath = "backups\$collectionName`_pre_migration_$(Get-Date -Format 'yyyyMMdd_HHmmss')"
 
+# La clé ne va JAMAIS sur une ligne de commande (sur un siège Windows, la ligne de commande d'un
+# processus se lit sans élévation) : Invoke-RestMethod la garde dans ce processus.
+# $apiKey : la clé du service (QDRANT__SERVICE__API_KEY de myia_qdrant/.env.production), à lire
+# dans le processus — jamais écrite en clair dans un script, jamais passée en argument.
+$headers = @{ 'api-key' = $apiKey }
+
 # 1. Backup collection spécifique
 .\myia_qdrant\scripts\backup\backup_collection.ps1 -Name $collectionName -Path $backupPath
 
 # 2. Supprimer ancienne collection
-curl -X DELETE "http://localhost:6333/collections/$collectionName" -H "api-key: $apiKey"
+Invoke-RestMethod -Method Delete -Uri "http://localhost:6333/collections/$collectionName" -Headers $headers -TimeoutSec 30
 
 # 3. Recréer avec 4096 dimensions
-curl -X PUT "http://localhost:6333/collections/$collectionName" `
-     -H "Content-Type: application/json" `
-     -H "api-key: $apiKey" `
-     -d '{
+$body = '{
        "vectors": {
          "size": 4096,
          "distance": "Cosine"
@@ -175,9 +178,11 @@ curl -X PUT "http://localhost:6333/collections/$collectionName" `
          "indexing_threshold_kb": 12000
        }
      }'
+Invoke-RestMethod -Method Put -Uri "http://localhost:6333/collections/$collectionName" `
+     -Headers $headers -ContentType 'application/json' -Body $body -TimeoutSec 60
 
 # 4. Valider création
-curl -H "api-key: $apiKey" "http://localhost:6333/collections/$collectionName"
+Invoke-RestMethod -Uri "http://localhost:6333/collections/$collectionName" -Headers $headers -TimeoutSec 30
 ```
 
 #### 2.3 Ordre de Migration Recommandé

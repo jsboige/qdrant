@@ -79,13 +79,19 @@ QDRANT__SERVICE__API_KEY=<YOUR_PRODUCTION_API_KEY>
 ```
 
 ### Usage de l'API Key
+Une clé ne va **JAMAIS** sur une ligne de commande : sur un siège Windows, la ligne de commande d'un
+processus se lit sans élévation (`Win32_Process.CommandLine`). Le helper transmet l'en-tête par STDIN
+(`curl --config -`) :
 ```bash
+. myia_qdrant/scripts/lib/curl_secret_header.sh
+QDRANT__SERVICE__API_KEY="<YOUR_PRODUCTION_API_KEY>"   # ou : source myia_qdrant/.env.production
+
 # Avec curl
-curl -H "api-key: <YOUR_PRODUCTION_API_KEY>" \
+curl_secret api-key "$QDRANT__SERVICE__API_KEY" \
      http://localhost:6333/collections
 
 # Service GenAI public
-curl -H "api-key: <YOUR_PRODUCTION_API_KEY>" \
+curl_secret api-key "$QDRANT__SERVICE__API_KEY" \
      https://genai.qdrant.myia.io/collections
 ```
 
@@ -162,16 +168,15 @@ curl https://genai.qdrant.myia.io/healthz
 
 ### Tests de Base
 ```bash
+# Le helper et la clé : voir « Usage de l'API Key » ci-dessus
 # Tester le service principal
-curl -X PUT 'http://localhost:6333/collections/test' \
+curl_secret api-key "$QDRANT__SERVICE__API_KEY" -X PUT 'http://localhost:6333/collections/test' \
      -H 'Content-Type: application/json' \
-     -H 'api-key: <YOUR_PRODUCTION_API_KEY>' \
      --data-raw '{"vectors": {"size": 384, "distance": "Cosine"}}'
 
 # Tester le service GenAI
-curl -X PUT 'https://genai.qdrant.myia.io/collections/test_genai' \
+curl_secret api-key "$QDRANT__SERVICE__API_KEY" -X PUT 'https://genai.qdrant.myia.io/collections/test_genai' \
      -H 'Content-Type: application/json' \
-     -H 'api-key: <YOUR_PRODUCTION_API_KEY>' \
      --data-raw '{"vectors": {"size": 384, "distance": "Cosine"}}'
 ```
 
