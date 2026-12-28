@@ -152,8 +152,12 @@ $backupPath = "backups\$collectionName`_pre_migration_$(Get-Date -Format 'yyyyMM
 
 # La clé ne va JAMAIS sur une ligne de commande (sur un siège Windows, la ligne de commande d'un
 # processus se lit sans élévation) : Invoke-RestMethod la garde dans ce processus.
-# $apiKey : la clé du service (QDRANT__SERVICE__API_KEY de myia_qdrant/.env.production), à lire
-# dans le processus — jamais écrite en clair dans un script, jamais passée en argument.
+# $apiKey : la clé du service (QDRANT__SERVICE__API_KEY de myia_qdrant/.env.production), lue
+# dans le processus — jamais écrite en clair dans un script, jamais passée en argument, et
+# jamais affichée (elle reste dans la variable).
+$apiKey = (Get-Content myia_qdrant\.env.production |
+           Select-String '^QDRANT__SERVICE__API_KEY=' |
+           ForEach-Object { $_.Line -replace '^QDRANT__SERVICE__API_KEY=', '' }).Trim()
 $headers = @{ 'api-key' = $apiKey }
 
 # 1. Backup collection spécifique

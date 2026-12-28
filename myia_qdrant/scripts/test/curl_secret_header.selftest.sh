@@ -422,12 +422,21 @@ done
 #              are not options of that kind. A non-secret header with an interpolated value
 #              (`-H "X-Request-Id: $REQ_ID"`) is not flagged (T12);
 #   P_SUBST — an option -H / --header whose value is a command substitution or a backtick
-#              (`-H "$(printf 'api-key: %s' "$KEY")"`): the result lands on curl's command line.
+#              (`-H "$(printf 'api-key: %s' "$KEY")"`): the result lands on curl's command line;
+#   P_PLACEHOLDER — an option -H / --header whose value carries a PLACEHOLDER that names a
+#              secret (`-H "api-key: <YOUR_API_KEY>"`): the shape a guide actually writes, and
+#              the one a reader completes by typing the real key. The option is anchored (the
+#              value must belong to -H / --header), so an environment assignment that merely
+#              shows a placeholder (`QDRANT__SERVICE__API_KEY="<YOUR_PRODUCTION_API_KEY>"`)
+#              is not flagged (T12).
 printf -v QC '["\x27"]'      # the class ["']
 printf -v NQC '[^\x27"]'     # the class [^'"]
 P_STRING="(api[-_]?key|authorization|cookie|access[-_]?token|auth[-_]?token|secret[-_]?key|client[-_]?secret|x-[a-z0-9-]*(key|token|auth|secret))${QC}?[[:space:]]*:${NQC}*\\$\\{?[A-Za-z_]"
 P_VARHDR="(^|[[:space:]])(-H|--header)( +|=)${QC}?\\$\\{?[A-Za-z_]"
 printf -v P_SUBST "(^|[[:space:]])(-H|--header)( +|=)${QC}?(\\$\\(|\x60)"
+# the secret word, spelled out: the option stays case-sensitive, the word may be in any case
+SECW='([Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Aa][Uu][Tt][Hh]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd])'
+printf -v P_PLACEHOLDER "(^|[[:space:]])(-H|--header)( +|=)${QC}?[^'\"]{0,120}<[^>\"']{0,80}${SECW}[^>\"']{0,80}>"
 COMMENT_LINE=":[0-9]+:[[:space:]]*(#|//)"   # "<path>:<line>:<content>" whose content is a comment
 # The scan covers the WHOLE MyIA tree, not only the scripts: a former form left in a live guide is
 # as harmful as one in a script — the guide is what people copy. Dated records are excepted
@@ -448,6 +457,7 @@ secret_argv_hits() {  # secret_argv_hits <root> <exclusion-array-name>: prints t
     grep -rniEI "${ex[@]}" -e "$P_STRING" "$root" 2>/dev/null
     grep -rnEI "${ex[@]}" -e "$P_VARHDR" "$root" 2>/dev/null
     grep -rnEI "${ex[@]}" -e "$P_SUBST" "$root" 2>/dev/null
+    grep -rnEI "${ex[@]}" -e "$P_PLACEHOLDER" "$root" 2>/dev/null
   } | grep -vE "$COMMENT_LINE"
 }
 nfiles="$( { find "$SCAN_ROOT" -type f -not -path '*/archive/*' -not -path '*/reports/*' \
@@ -505,9 +515,11 @@ curl -s -H $AUTH "$URL"
 curl -s -H "$(printf 'api-key: %s' "$KEY")" "$URL"
 curl -s --header="$(build_auth "$TOKEN")" "$URL"
 curl -s -H `printf 'api-key: %s' "$KEY"` "$URL"
+curl -s -H "api-key: <YOUR_API_KEY>" "$URL"
+curl -s --header "Authorization: Bearer <YOUR_TOKEN>" "$URL"
 EOF
 n_ctl="$(secret_argv_hits "$T/ctl" EXCL | grep -c .)"
-check "T11 control: the patterns match a file written in the former forms (n=$n_ctl of 11 lines)" test "$n_ctl" -ge "11"
+check "T11 control: the patterns match a file written in the former forms (n=$n_ctl of 13 lines)" test "$n_ctl" -ge "13"
 
 # ---- T12: CONTROL of T8 — legitimate lines are NOT flagged --------------------
 cat > "$T/ctl/scripts/legit.sh" <<'EOF'
@@ -519,6 +531,8 @@ grep -h "$pattern" file
 tar -h "$x" archive.tar
 stamp="$(date -u +%s)"
 curl -s -H "X-Trace: $(date -u +%s)" "$URL"
+curl -s -H "X-Trace: <id>" "$URL"
+QDRANT__SERVICE__API_KEY="<YOUR_PRODUCTION_API_KEY>"
 EOF
 cat > "$T/ctl/scripts/legit.ps1" <<'EOF'
 $headers = @{ 'api-key' = $apiKey }
@@ -526,7 +540,7 @@ $h2 = @{ Authorization = "Bearer $token" }
 $r = Invoke-RestMethod -Uri $u -Headers @{ 'api-key' = $apiKey } -TimeoutSec 30
 EOF
 legit_hits="$(secret_argv_hits "$T/ctl/scripts" EXCL | grep -v 'former.sh')"
-check "T12 control: legitimate lines are not flagged (non-secret header, in-process hashtables, lowercase -h of other tools, comments)" test -z "$legit_hits"
+check "T12 control: legitimate lines are not flagged (non-secret header, in-process hashtables, lowercase -h of other tools, comments, placeholder in a non-secret header, placeholder in an environment assignment)" test -z "$legit_hits"
 if [[ -n "$legit_hits" ]]; then
   echo "$legit_hits" | cut -c1-200 | sed 's/^/       /'
 fi

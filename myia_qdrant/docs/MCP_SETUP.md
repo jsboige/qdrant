@@ -263,6 +263,10 @@ Si tu as déployé BGE-M3 via Ollama:
 
 1. **Modifier la collection** (1024 dims au lieu de 384):
 ```bash
+# Le helper et la clé (mêmes deux lignes qu'à l'étape 2) :
+. myia_qdrant/scripts/lib/curl_secret_header.sh
+QDRANT__SERVICE__API_KEY="<YOUR_PRODUCTION_API_KEY>"   # ou : source myia_qdrant/.env.production
+
 curl_secret api-key "$QDRANT__SERVICE__API_KEY" -X PUT "http://localhost:6333/collections/code_search_bge" \
   -H "Content-Type: application/json" \
   -d '{
@@ -371,6 +375,10 @@ uvx mcp-server-qdrant --help
 
 **Créer manuellement**:
 ```bash
+# Le helper et la clé (mêmes deux lignes qu'à l'étape 2) :
+. myia_qdrant/scripts/lib/curl_secret_header.sh
+QDRANT__SERVICE__API_KEY="<YOUR_PRODUCTION_API_KEY>"   # ou : source myia_qdrant/.env.production
+
 curl_secret api-key "$QDRANT__SERVICE__API_KEY" -X PUT "http://localhost:6333/collections/code_search" \
   -H "Content-Type: application/json" \
   -d '{"vectors": {"size": 384, "distance": "Cosine"}}'

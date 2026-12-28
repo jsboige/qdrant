@@ -169,6 +169,9 @@ curl https://genai.qdrant.myia.io/healthz
 ### Tests de Base
 ```bash
 # Le helper et la clé : voir « Usage de l'API Key » ci-dessus
+. myia_qdrant/scripts/lib/curl_secret_header.sh
+QDRANT__SERVICE__API_KEY="<YOUR_PRODUCTION_API_KEY>"   # ou : source myia_qdrant/.env.production
+
 # Tester le service principal
 curl_secret api-key "$QDRANT__SERVICE__API_KEY" -X PUT 'http://localhost:6333/collections/test' \
      -H 'Content-Type: application/json' \
