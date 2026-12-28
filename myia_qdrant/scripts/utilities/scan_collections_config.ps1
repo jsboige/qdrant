@@ -5,6 +5,10 @@
 #   -QdrantUrl <url>    (défaut : http://localhost:6333)
 # L'export JSON (fin de script) s'écrit sous `myia_qdrant/diagnostics/` du RÉPERTOIRE COURANT :
 # lancer depuis la racine du dépôt pour le trouver.
+# Sorties : 0 = scan terminé · 1 = fichier d'environnement illisible, ou liste des collections
+# inaccessible (HTTP, délai, réseau — le message porte la cause). Depuis le 28/12/2026 une erreur
+# HTTP comme un 401 arrête le script avec le code 1 ; avant (curl, statut non contrôlé), elle
+# affichait « 0 collections trouvées » et rendait le code 0. Chaque requête est bornée à 30 s.
 
 param(
     [string]$EnvFile = "",
@@ -39,7 +43,7 @@ try {
     $collections = $response.result.collections
     Write-Host "✓ $($collections.name.Count) collections trouvées`n" -ForegroundColor Green
 } catch {
-    Write-Host "✗ Erreur lors de la récupération des collections" -ForegroundColor Red
+    Write-Host "✗ Erreur lors de la récupération des collections : $($_.Exception.Message)" -ForegroundColor Red
     exit 1
 }
 
@@ -82,7 +86,7 @@ foreach ($col in $collections.name) {
         Write-Host "    Points: $pointsCount | Vectors: $vectorsCount`n" -ForegroundColor Gray
         
     } catch {
-        Write-Host "✗ Erreur lors de l'analyse de $col" -ForegroundColor Red
+        Write-Host "✗ Erreur lors de l'analyse de ${col} : $($_.Exception.Message)" -ForegroundColor Red
     }
 }
 

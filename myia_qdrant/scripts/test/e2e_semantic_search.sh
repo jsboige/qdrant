@@ -13,6 +13,7 @@
 #   3 = dimension mismatch
 #   4 = search returned no results
 #   5 = search latency too high (>3s)
+#   6 = helper lib/curl_secret_header.sh missing (no request is made)
 
 set -euo pipefail
 
@@ -24,16 +25,21 @@ ENV_FILE="$REPO_ROOT/myia_qdrant/.env.production"
 # Secret headers go to curl through STDIN, never on a command line: on a Windows seat the
 # command line of every process is readable by every other process without elevation.
 # Self-test: myia_qdrant/scripts/test/curl_secret_header.selftest.sh
-. "$SCRIPT_DIR/../lib/curl_secret_header.sh"
+LIB="$SCRIPT_DIR/../lib/curl_secret_header.sh"
+if [[ ! -f "$LIB" ]]; then
+  echo "FAIL: $LIB not found (it keeps the secret headers off the command line)" >&2
+  exit 6
+fi
+. "$LIB"
 
 if [[ ! -f "$ENV_FILE" ]]; then
   echo "FAIL: $ENV_FILE not found" >&2
   exit 1
 fi
 
-set -o allexport
+# Sourced WITHOUT allexport: the values stay shell variables, so no child process carries them
+# in its environment block.
 source "$ENV_FILE"
-set +o allexport
 
 QUERY="${1:-binary quantization performance}"
 COLLECTION="${QDRANT_COLLECTION_NAME:-roo_tasks_semantic_index}"

@@ -172,7 +172,7 @@ Use after any change to Qdrant config, embedding service, or RooSync env.
 Exits non-zero if embedding service down, Qdrant down, dim mismatch, or no results.
 Reads env from `myia_qdrant/.env.production` (`EMBEDDING_API_*`, `QDRANT__SERVICE__API_KEY`).
 
-**Secret headers never travel on a command line (2026-12-28).** On a Windows seat every process can read the command line of every other process without elevation (`Win32_Process.CommandLine`), so `curl -H "api-key: <key>"` hands the key to whatever runs during the request — this e2e did it five times per run, at each sweep, and `scan_collections_config.ps1` twice. The e2e now sources `myia_qdrant/scripts/lib/curl_secret_header.sh` and calls `curl_secret <header-name> <header-value> <curl args…>` (the header reaches curl through STDIN with `--config -`; `-s` is added, the exit status is curl's); the scan script uses `Invoke-RestMethod -Headers` and resolves its default `.env.production` from its own location. **Rule for any new probe:** a secret goes in a header built in-process or through `curl_secret`, never as an argument. Regression net: `bash myia_qdrant/scripts/test/curl_secret_header.selftest.sh` (Windows only; fake keys, local servers — 34 checks: the header is sent, absent from the sampled `curl.exe` command lines while the former form is seen there, the real e2e and the scan script pass against a fake stack, no live script under `myia_qdrant/scripts/` passes a secret header to `curl -H` any more). The archived incident scripts under `myia_qdrant/archive/` still carry the former form: historical records, not to be run.
+**Secret headers never travel on a command line (2026-12-28).** On a Windows seat every process can read the command line of every other process without elevation (`Win32_Process.CommandLine`), so `curl -H "api-key: <key>"` hands the key to whatever runs during the request — this e2e did it five times per run, at each sweep, and `scan_collections_config.ps1` twice. The e2e now sources `myia_qdrant/scripts/lib/curl_secret_header.sh` and calls `curl_secret <header-name> <header-value> <curl args…>` (the header reaches curl through STDIN with `--config -`; `-s` is added; curl's exit status is returned; a name or value holding a line break is refused with status 125); it also sources its env file **without `allexport`**, so the keys stay shell variables and enter no process environment. The scan script uses `Invoke-RestMethod -Headers` (a wrong key now ends the scan with exit 1 and the HTTP status in the message, where `curl` used to print "0 collections" and exit 0) and resolves its default `.env.production` from its own location. **Rule for any new probe:** a secret goes in a header built in-process or through `curl_secret`, never as an argument — and never through a `-H "$variable"` argument either. Regression net: `bash myia_qdrant/scripts/test/curl_secret_header.selftest.sh` (Windows only; fake keys, servers on 127.0.0.1 — 50 checks: the header is sent to a stack that answers only to the right key, absent from the sampled `curl.exe` command lines while the former form is seen there, the real e2e and the scan script pass against the fake stack under pwsh 7 and Windows PowerShell 5.1, and no live script under `myia_qdrant/scripts/` passes a secret header to an external program as an argument any more; the last three checks are controls proving that the sampler, the escaping check and the structural patterns can fail). The archived incident scripts under `myia_qdrant/archive/` still carry the former form: historical records, not to be run. What this does **not** cover: a process of the same user holding memory-read rights on another one — a key has to live somewhere while it is used.
 
 ## API Authentication
 
@@ -181,12 +181,15 @@ Each instance has its own API key. Keys are stored in env files (never commit th
 - **Students**: `myia_qdrant/.env.students` → variable `QDRANT__SERVICE__API_KEY`
 
 ```bash
+# Secret headers never go on a command line (readable by every process on a Windows seat):
+# source the helper, then call curl_secret — see "E2E Semantic Search Test" above.
+. myia_qdrant/scripts/lib/curl_secret_header.sh
 # Production (port 6333, also exposed via qdrant.myia.io:443)
 source myia_qdrant/.env.production
-curl -H "api-key: $QDRANT__SERVICE__API_KEY" http://localhost:6333/collections
+curl_secret api-key "$QDRANT__SERVICE__API_KEY" http://localhost:6333/collections
 # Students (port 6335)
 source myia_qdrant/.env.students
-curl -H "api-key: $QDRANT__SERVICE__API_KEY" http://localhost:6335/collections
+curl_secret api-key "$QDRANT__SERVICE__API_KEY" http://localhost:6335/collections
 ```
 
 ## Known Issues & Patterns
