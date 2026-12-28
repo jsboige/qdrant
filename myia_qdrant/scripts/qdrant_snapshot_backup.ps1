@@ -55,8 +55,10 @@
     CONFIRMED copies older than it (confirmed SERVER-SIDE for the offsite destination, like the
     reference). Until then the evening pass kept the reference copy alone and ignored this value —
     measured 2026-12-28: with -DailyKeep 3 the same 13 deletions as with the default, in a path
-    that deletes permanently. A copy the verifier cannot confirm takes no slot and is never deleted;
-    a dir without a .snapshot file is not a copy (offsite: never deleted either).
+    that deletes permanently. In the EVENING pass a copy the verifier cannot confirm takes no slot
+    and is never deleted; a dir without a .snapshot file is not a copy (offsite: never deleted
+    either — that one applies to both passes). The nightly pass keeps its historical rule and
+    fills no protected set.
 
 .NOTES
     API key read from myia_qdrant/.env.production (QDRANT__SERVICE__API_KEY). Never printed.
@@ -396,7 +398,8 @@ function Get-RetentionDeleteCandidates {
     # Evening pass: only the dirs STRICTLY OLDER than the verified reference copy are candidates,
     # and the reference itself is kept. Nightly pass: every dir outside the keep set.
     # $Protected = copies that could NOT be confirmed (2026-12-28): they are never deleted, and
-    # they do not consume a keep slot either (they are not in $Keep).
+    # they do not consume a keep slot either (they are not in $Keep). Filled by the evening pass
+    # only; it is empty in the nightly pass.
     param([object[]]$DayDirs, $Keep, [string]$RefDate, [bool]$EveningPass, $Protected)
     $isProtected = { param($n) if ($Protected -and $Protected.Contains($n)) { return $true } return $false }
     if ($EveningPass) {
@@ -416,7 +419,8 @@ function Get-RetentionCopyConfirmation {
     # Returns one of three states:
     #   'nofile'       dir without a .snapshot file: not a copy (residue), deletable, no slot;
     #   'confirmed'    the copy exists where the destination's truth lives;
-    #   'unconfirmed'  a file is present but its delivery could not be confirmed => protected.
+    #   'unconfirmed'  a file is present but its delivery could not be confirmed => protected
+    #                  (by the evening pass, the only caller that builds a protected set).
     # -SaVerifyPath $null => the local destination: the local file IS the copy.
     param([string]$Root, [string]$DirName, [string]$SaVerifyPath)
     $file = @(Get-ChildItem -Path "$Root/$DirName" -Filter '*.snapshot' -File -ErrorAction SilentlyContinue | Select-Object -First 1)
@@ -948,6 +952,11 @@ foreach ($d in $destinations) {
     $dayDirs = Get-ChildItem -Path $root -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\d{4}-\d{2}-\d{2}$' }
     $keep = New-Object System.Collections.Generic.HashSet[string]
     # Copies that could not be confirmed: never deleted, and they do not consume a keep slot.
+    # EVENING PASS ONLY (2026-12-28): the nightly pass fills no protected set and keeps its
+    # historical rule — the DailyKeep newest dirs, the SA GATE on the newest kept copy older than
+    # today, and when the helper or the key is absent it proceeds WITHOUT server-side confirmation
+    # as before. (Second independent review of the corrected patch, same day: the guarantee must
+    # not be advertised beyond the pass that builds it.)
     $protected = New-Object System.Collections.Generic.HashSet[string]
     # SA verifier paths are needed by the keep set (confirmation of every kept copy) and by the
     # SA GATE below — computed once here (2026-12-28).
@@ -963,7 +972,7 @@ foreach ($d in $destinations) {
         # older than the reference join the keep set (before: silently ignored). For the offsite
         # destination the confirmation is SERVER-SIDE (the upload is a direct Drive API call, the
         # G: tree is only a mirror): a local file whose delivery cannot be confirmed does not take
-        # a slot and is protected from deletion.
+        # a slot and is protected from deletion. Evening pass only (see the $protected comment).
         # A plain scriptblock on purpose (no GetNewClosure): a module closure does not see the
         # functions of the script scope; invoked with & it resolves $root, $saVerify and the
         # function through the ordinary scope chain.
