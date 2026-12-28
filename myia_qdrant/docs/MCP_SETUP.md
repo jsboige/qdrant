@@ -181,10 +181,14 @@ uvx --help
 ### Étape 2: Créer Collection Qdrant
 
 ```bash
+# La clé ne va JAMAIS sur une ligne de commande (sur un siège Windows, elle serait lisible par
+# tous les processus) : le helper la transmet par STDIN.
+. myia_qdrant/scripts/lib/curl_secret_header.sh
+QDRANT__SERVICE__API_KEY="<YOUR_PRODUCTION_API_KEY>"   # ou : source myia_qdrant/.env.production
+
 # Créer collection code_search dans production
-curl -X PUT "http://localhost:6333/collections/code_search" \
+curl_secret api-key "$QDRANT__SERVICE__API_KEY" -X PUT "http://localhost:6333/collections/code_search" \
   -H "Content-Type: application/json" \
-  -H "api-key: <YOUR_PRODUCTION_API_KEY>" \
   -d '{
     "vectors": {
       "size": 384,
@@ -259,9 +263,8 @@ Si tu as déployé BGE-M3 via Ollama:
 
 1. **Modifier la collection** (1024 dims au lieu de 384):
 ```bash
-curl -X PUT "http://localhost:6333/collections/code_search_bge" \
+curl_secret api-key "$QDRANT__SERVICE__API_KEY" -X PUT "http://localhost:6333/collections/code_search_bge" \
   -H "Content-Type: application/json" \
-  -H "api-key: <YOUR_PRODUCTION_API_KEY>" \
   -d '{
     "vectors": {
       "size": 1024,
@@ -368,9 +371,8 @@ uvx mcp-server-qdrant --help
 
 **Créer manuellement**:
 ```bash
-curl -X PUT "http://localhost:6333/collections/code_search" \
+curl_secret api-key "$QDRANT__SERVICE__API_KEY" -X PUT "http://localhost:6333/collections/code_search" \
   -H "Content-Type: application/json" \
-  -H "api-key: <YOUR_PRODUCTION_API_KEY>" \
   -d '{"vectors": {"size": 384, "distance": "Cosine"}}'
 ```
 

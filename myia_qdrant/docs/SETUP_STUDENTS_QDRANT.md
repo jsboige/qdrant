@@ -264,17 +264,21 @@ sudo systemctl reload nginx
 #### 1. Tests de connectivité de base
 
 ```bash
+# La clé ne va JAMAIS sur une ligne de commande (sur un siège Windows, elle serait lisible par
+# tous les processus) : le helper la transmet par STDIN.
+. myia_qdrant/scripts/lib/curl_secret_header.sh
+QDRANT__SERVICE__API_KEY="<YOUR_STUDENTS_API_KEY>"   # ou : source myia_qdrant/.env.students
+
 # Test de santé via HTTPS
 curl -k https://students.qdrant.myia.io/healthz
 
 # Test avec API key
-curl -k -H "api-key: <YOUR_STUDENTS_API_KEY>" \
+curl_secret api-key "$QDRANT__SERVICE__API_KEY" -k \
      https://students.qdrant.myia.io/
 
 # Test de création de collection
-curl -k -X PUT 'https://students.qdrant.myia.io/collections/test_collection' \
+curl_secret api-key "$QDRANT__SERVICE__API_KEY" -k -X PUT 'https://students.qdrant.myia.io/collections/test_collection' \
      -H 'Content-Type: application/json' \
-     -H 'api-key: <YOUR_STUDENTS_API_KEY>' \
      --data-raw '{
          "vectors": {
              "size": 384,
@@ -287,11 +291,13 @@ curl -k -X PUT 'https://students.qdrant.myia.io/collections/test_collection' \
 
 ```bash
 # Test de latence
-curl -k -o /dev/null -s -w "Total time: %{time_total}s\n" \
-     -H "api-key: <YOUR_STUDENTS_API_KEY>" \
+curl_secret api-key "$QDRANT__SERVICE__API_KEY" -k -o /dev/null -s -w "Total time: %{time_total}s\n" \
      https://students.qdrant.myia.io/
 
 # Test de charge (avec Apache Bench)
+# ⚠ Apache Bench place l'en-tête sur sa propre ligne de commande : la clé y serait lisible par
+# tous les processus du siège. Sur un poste Windows, n'utilisez `ab` qu'avec une clé jetable, ou
+# remplacez-le par une boucle `curl_secret`.
 ab -n 100 -c 10 -H "api-key: <YOUR_STUDENTS_API_KEY>" \
    https://students.qdrant.myia.io/collections
 ```
