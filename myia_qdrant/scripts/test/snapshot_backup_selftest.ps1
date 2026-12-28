@@ -8,7 +8,8 @@
     fake inputs:
       T1  orphan cleanup (2026-11-26): v1.20.2 returns creation_time NULL -> the UTC build time is
           taken from the snapshot NAME; today's leftover must be KEPT (the REUSE path needs it), only
-          >48h goes.
+          >48h goes. 2026-12-28: under -WhatIf nothing is deleted server-side (the block runs before
+          the retention gate and used to delete on every dry-run of the evening pass).
       T2  transit volume (2026-11-26): candidates must keep snapshot + margin + max(floor GB, floor
           %) free, and the script REFUSES when no candidate qualifies (no silent fallback to %TEMP%).
       T3  NO-TRANSIT (2026-11-26): the server-side file is read in place only when it exists with
@@ -33,6 +34,15 @@
           time. The evening pass now targets the NEWEST DELIVERED copy within -RetentionRefMaxAgeHours;
           a stale delivery is refused, the SA GATE still verifies the reference server-side, and only
           the dirs STRICTLY OLDER than it are deletion candidates (nightly rule unchanged).
+      T10 EVENING-PASS KEEP SET (2026-12-28): -DailyKeep was IGNORED by the evening pass — with
+          -DailyKeep 3 the dry-run rendered the same 13 deletions as with the default, in a path that
+          deletes PERMANENTLY. The DailyKeep - 1 newest CONFIRMED copies older than the reference now
+          join the keep set; an empty residue dir is not a copy and never takes a slot.
+      T11 KEPT-COPY CONFIRMATION (2026-12-28, review of the first T10 patch): a keep slot was granted
+          on a LOCAL test (a .snapshot file in the G: mirror) while an offsite delivery is a
+          SERVER-SIDE property and the SA GATE verified the reference alone. Every kept copy is now
+          confirmed where the truth of the destination lives; an UNCONFIRMED copy takes no slot and
+          is protected from deletion; offsite, a dir without a snapshot file is never deleted.
     Extraction = text between two unique WHOLE lines of the script, so a refactor that moves or
     re-indents a block fails loudly here instead of silently testing stale code.
 
@@ -124,6 +134,22 @@ $expectDel = @('c-1-2026-11-20-10-00-00-0.snapshot', 'c-1-2026-11-23-01-17-01-1.
 $gotDel = (@($script:deleted | Sort-Object) -join ',')
 Assert ($gotDel -eq (@($expectDel | Sort-Object) -join ',')) "deleted = exactly the 3 expired (got: $gotDel)"
 Assert ($orphDeleted -eq 3) "orphDeleted = 3 (got $orphDeleted)"
+# b) -WhatIf: a dry-run deletes NOTHING server-side (2026-12-28). This block runs before the
+#    retention gate and used to issue a REAL DELETE on every dry-run of the evening pass.
+$script:deleted = @(); $script:log = @()
+$WhatIfPreference = $true
+. ([scriptblock]::Create($t1))
+$WhatIfPreference = $false
+Assert ($script:deleted.Count -eq 0) "WhatIf: no server-side delete (got $($script:deleted.Count))"
+Assert ($orphDeleted -eq 0) "WhatIf: orphDeleted = 0 (got $orphDeleted)"
+$announced = @($script:log | Where-Object { $_ -match 'WhatIf: would delete server-side orphan snapshot' })
+Assert (($announced.Count -eq 3) -and (@($announced | Where-Object { $_ -match '2026-11-23-01-17-01-1|2026-11-24-11-59-59|2026-11-20-10-00-00' }).Count -eq 3)) "WhatIf: the 3 expired snapshots are announced, not deleted (got $($announced.Count))"
+# (the summary line "Orphan cleanup: N deleted of ..." sits AFTER the extracted block — it is
+#  written by the nightly log, not by this unit)
+# c) control: the same block, without WhatIf, deletes again (the b) result is not a dead block).
+$script:deleted = @()
+. ([scriptblock]::Create($t1))
+Assert ($script:deleted.Count -eq 3) "control: without WhatIf the 3 expired snapshots are deleted (got $($script:deleted.Count))"
 
 Write-Host 'T2  transit volume (floor = max(GB, %) ; REFUSE when no candidate)'
 $t2 = Get-Block '            $noTransitVolume = $false' '            if (-not (Test-Path $TempDir)) { New-Item -ItemType Directory -Path $TempDir -Force | Out-Null }'
@@ -637,6 +663,205 @@ Assert (($c.Count -eq 1) -and ($c[0].Name -eq '2026-12-20')) "l) one dir in, one
 
 if ($t9root.StartsWith([System.IO.Path]::GetTempPath()) -and (Test-Path -LiteralPath $t9root)) {
     Remove-Item -LiteralPath $t9root -Recurse -Force
+}
+
+Write-Host 'T10 EVENING-PASS KEEP SET (2026-12-28: -DailyKeep was IGNORED by the evening pass)'
+# Measured 2026-12-28: with 14 dated copies off site, the dry-run of -RetentionOnly rendered the
+# SAME "13 would delete, kept=1" with -DailyKeep 3 as with the default: the evening pass kept the
+# reference copy alone and never read the parameter, in a path that deletes PERMANENTLY. The
+# DailyKeep - 1 newest CONFIRMED copies older than the reference now join the keep set (the
+# confirmation oracle is T11; here the local presence of a file plays it). The
+# function under test is the REAL code, extracted from the script.
+$t10 = Get-Block 'function Get-EveningPassOlderKept {' '# ---- END Get-EveningPassOlderKept ----'
+Assert ($t10 -match '(?s)^function Get-EveningPassOlderKept \{.*\}\s*$') 'a) Get-EveningPassOlderKept extracted whole'
+Assert (@($lines | Where-Object { $_ -match 'Get-EveningPassOlderKept -DayDirs @\(\$dayDirs\) -RefDate \$refDate -DailyKeep \$DailyKeep' }).Count -eq 1) 'a) the evening pass adds the older kept copies to its keep set'
+Assert (@($lines | Where-Object { $_ -match '^\s+\[void\]\$keep\.Add\(\$refDate\)\s*$' }).Count -eq 1) 'a) the reference copy is still added first'
+. ([scriptblock]::Create($t10))
+
+$t10root = Join-Path ([System.IO.Path]::GetTempPath()) ('qdrant-keepset-selftest-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+# The offsite root as the evening sweep of 2026-12-28 sees it: the delivered reference copy (28/12),
+# two older delivered copies, an EMPTY residue of an aborted upload (24/12), two older delivered
+# copies and one much older one.
+foreach ($day in @('2026-12-28', '2026-12-27', '2026-12-26', '2026-12-24', '2026-12-21', '2026-12-20', '2026-12-11')) {
+    New-Item -ItemType Directory -Path (Join-Path $t10root $day) -Force | Out-Null
+}
+foreach ($day in @('2026-12-28', '2026-12-27', '2026-12-26', '2026-12-21', '2026-12-20', '2026-12-11')) {
+    Set-Content -LiteralPath (Join-Path $t10root "$day\c-1-$day-01-17-13-0.snapshot") -Value 'fake' -Encoding utf8
+}
+$t10dirs = @(Get-ChildItem -Path $t10root -Directory | Where-Object { $_.Name -match '^\d{4}-\d{2}-\d{2}$' })
+
+# b) DailyKeep = 1 (the default): nothing older is kept — the historical behaviour.
+$r = @(Get-EveningPassOlderKept -DayDirs $t10dirs -RefDate '2026-12-28' -DailyKeep 1)
+Assert ($r.Count -eq 0) "b) DailyKeep=1 -> nothing older kept (got $($r.Count))"
+# c) DailyKeep = 3: the 2 newest delivered copies older than the reference.
+$r = @(Get-EveningPassOlderKept -DayDirs $t10dirs -RefDate '2026-12-28' -DailyKeep 3)
+Assert ((($r | Sort-Object) -join ',') -eq '2026-12-26,2026-12-27') "c) DailyKeep=3 -> the 2 newest delivered older copies (got '$($r -join ',')')"
+# d) DailyKeep = 4: the empty residue (24/12) is NOT a copy and does not take a slot.
+$r = @(Get-EveningPassOlderKept -DayDirs $t10dirs -RefDate '2026-12-28' -DailyKeep 4)
+Assert ((($r | Sort-Object) -join ',') -eq '2026-12-21,2026-12-26,2026-12-27') "d) an empty residue dir never counts as a copy (got '$($r -join ',')')"
+# e) DailyKeep larger than the number of delivered copies: all of them are kept, no throw.
+$r = @(Get-EveningPassOlderKept -DayDirs $t10dirs -RefDate '2026-12-28' -DailyKeep 10)
+Assert ((($r | Sort-Object) -join ',') -eq '2026-12-11,2026-12-20,2026-12-21,2026-12-26,2026-12-27') "e) DailyKeep=10 -> every delivered older copy (got '$($r -join ',')')"
+# f) DailyKeep <= 0: nothing kept, no throw (the parameter is never negative in practice).
+$r = @(Get-EveningPassOlderKept -DayDirs $t10dirs -RefDate '2026-12-28' -DailyKeep 0)
+Assert ($r.Count -eq 0) "f) DailyKeep=0 -> nothing kept (got $($r.Count))"
+# g) a dir NEWER than the reference is never in the result.
+$r = @(Get-EveningPassOlderKept -DayDirs $t10dirs -RefDate '2026-12-27' -DailyKeep 3)
+Assert ((($r | Sort-Object) -join ',') -eq '2026-12-21,2026-12-26') "g) only the dirs strictly older than the reference (got '$($r -join ',')')"
+# the function returns them NEWEST FIRST (the order the keep set is built in).
+Assert (($r -join ',') -eq '2026-12-26,2026-12-21') "g) the kept copies come newest first (got '$($r -join ',')')"
+# h) no day dir at all -> nothing kept, no throw.
+$r = @(Get-EveningPassOlderKept -DayDirs @() -RefDate '2026-12-28' -DailyKeep 3)
+Assert ($r.Count -eq 0) "h) no day dir -> nothing kept (got $($r.Count))"
+# i) end to end on the REAL keep set: with DailyKeep=3 the candidates are the older dirs minus the
+#    2 kept copies; with DailyKeep=1 the historical 13-candidate shape is unchanged.
+$keep3 = New-Object System.Collections.Generic.HashSet[string]
+[void]$keep3.Add('2026-12-28')
+foreach ($x in @(Get-EveningPassOlderKept -DayDirs $t10dirs -RefDate '2026-12-28' -DailyKeep 3)) { [void]$keep3.Add($x) }
+$c = @(Get-RetentionDeleteCandidates -DayDirs $t10dirs -Keep $keep3 -RefDate '2026-12-28' -EveningPass $true)
+$cNames = ((@($c | ForEach-Object { $_.Name }) | Sort-Object) -join ',')
+Assert ($cNames -eq '2026-12-11,2026-12-20,2026-12-21,2026-12-24') "i) DailyKeep=3 -> the 4 older dirs outside the keep set (got '$cNames')"
+$keep1 = New-Object System.Collections.Generic.HashSet[string]
+[void]$keep1.Add('2026-12-28')
+$c = @(Get-RetentionDeleteCandidates -DayDirs $t10dirs -Keep $keep1 -RefDate '2026-12-28' -EveningPass $true)
+$cNames = ((@($c | ForEach-Object { $_.Name }) | Sort-Object) -join ',')
+Assert ($cNames -eq '2026-12-11,2026-12-20,2026-12-21,2026-12-24,2026-12-26,2026-12-27') "i) DailyKeep=1 -> the historical shape (got '$cNames')"
+# j) edge cases asked by the review of 2026-12-28: no throw, nothing kept, and an empty reference
+#    date deletes NOTHING (fail-safe).
+$r = @(Get-EveningPassOlderKept -DayDirs $t10dirs -RefDate '' -DailyKeep 3)
+Assert ($r.Count -eq 0) "j) empty reference date -> nothing kept (got $($r.Count))"
+$c = @(Get-RetentionDeleteCandidates -DayDirs $t10dirs -Keep (New-Object System.Collections.Generic.HashSet[string]) -RefDate '' -EveningPass $true)
+Assert ($c.Count -eq 0) "j) empty reference date -> no deletion candidate (got $($c.Count))"
+$r = @(Get-EveningPassOlderKept -DayDirs $null -RefDate '2026-12-28' -DailyKeep 3)
+Assert ($r.Count -eq 0) "j) null dir list -> nothing kept (got $($r.Count))"
+$ghostDir = New-Object psobject -Property @{ Name = '2026-12-22'; FullName = (Join-Path $t10root '2026-12-22') }   # listed, gone before the check
+$r = @(Get-EveningPassOlderKept -DayDirs @($ghostDir) -RefDate '2026-12-28' -DailyKeep 3)
+Assert ($r.Count -eq 0) "j) a dir that vanished between listing and check takes no slot, no throw (got '$($r -join ',')')"
+$oddDir = New-Object psobject -Property @{ Name = 'not-a-date'; FullName = (Join-Path $t10root 'not-a-date') }
+$r = @(Get-EveningPassOlderKept -DayDirs @($oddDir) -RefDate '2026-12-28' -DailyKeep 3)
+Assert ($r.Count -eq 0) "j) a non-date dir name is never a kept copy (got '$($r -join ',')')"
+# k) the reference and anything NEWER are never deletion candidates (reviewer's case c).
+New-Item -ItemType Directory -Path (Join-Path $t10root '2026-12-29') -Force | Out-Null
+$t10dirs29 = @(Get-ChildItem -Path $t10root -Directory | Where-Object { $_.Name -match '^\d{4}-\d{2}-\d{2}$' })
+$keepRef = New-Object System.Collections.Generic.HashSet[string]
+[void]$keepRef.Add('2026-12-28')
+$c = @(Get-RetentionDeleteCandidates -DayDirs $t10dirs29 -Keep $keepRef -RefDate '2026-12-28' -EveningPass $true)
+Assert (@($c | Where-Object { $_.Name -ge '2026-12-28' }).Count -eq 0) "k) the reference and anything newer are never candidates (got '$((@($c | ForEach-Object { $_.Name }) | Sort-Object) -join ',')')"
+Assert ($c.Count -eq 6) "k) the six older dirs are candidates (got $($c.Count))"
+
+if ($t10root.StartsWith([System.IO.Path]::GetTempPath()) -and (Test-Path -LiteralPath $t10root)) {
+    Remove-Item -LiteralPath $t10root -Recurse -Force
+}
+
+Write-Host 'T11 KEPT-COPY CONFIRMATION (2026-12-28: a kept copy is CONFIRMED where the truth of the destination lives)'
+# Review of the first T10 patch (2026-12-28): the keep slot was granted on a LOCAL test (a
+# .snapshot file in the G: mirror) while an offsite delivery is a SERVER-SIDE property and the
+# SA GATE verified the reference alone. A never-delivered copy could take a slot and push a REAL
+# older copy into a PERMANENT deletion. Every kept copy is now confirmed server-side (offsite);
+# an UNCONFIRMED copy takes no slot and is protected from deletion; an empty residue is neither.
+# The function under test is the REAL code; the verifier is a fake child process that plays the
+# SA verifier's exit codes (0 OK, 2 ABSENT/divergent, 3 auth/network).
+$t11 = Get-Block 'function Get-RetentionCopyConfirmation {' '# ---- END Get-RetentionCopyConfirmation ----'
+Assert ($t11 -match '(?s)^function Get-RetentionCopyConfirmation \{.*\}\s*$') 'a) Get-RetentionCopyConfirmation extracted whole'
+. ([scriptblock]::Create($t11))
+# a) the wiring lives in the main loop, which no unit test reaches: its lines are pinned here.
+Assert (@($lines | Where-Object { $_ -match 'Get-RetentionCopyConfirmation -Root \$root -DirName \$dirName -SaVerifyPath \$saVerify' }).Count -eq 1) 'a) the offsite keep set is confirmed through Get-RetentionCopyConfirmation'
+Assert (@($lines | Where-Object { $_ -match '-DailyKeep \$DailyKeep -Verify \$verifyBlock -Unconfirmed \$unconfirmed' }).Count -eq 1) 'a) the oracle and the unconfirmed list reach the keep-set builder'
+Assert (@($lines | Where-Object { $_ -match "if \(\`$d\.Name -eq 'offsite' -and \`$saAvailable\) \{" }).Count -eq 1) 'a) the oracle is built for the offsite destination only, and only with the SA verifier'
+Assert (@($lines | Where-Object { $_ -match 'foreach \(\$u in @\(\$unconfirmed\)\) \{ \[void\]\$protected\.Add\(\$u\) \}' }).Count -eq 1) 'a) unconfirmed copies join the protected set'
+Assert (@($lines | Where-Object { $_ -match '-EveningPass \(\[bool\]\$RetentionOnly\) -Protected \$protected' }).Count -eq 1) 'a) protected copies are excluded from the deletion candidates'
+Assert (@($lines | Where-Object { $_ -match 'if \(\(-not \$keep\.Contains\(\$x\.Name\)\) -and \(-not \$protected\.Contains\(\$x\.Name\)\)\)' }).Count -eq 1) 'a) the delete loop re-tests the protected set itself'
+Assert (@($lines | Where-Object { $_ -match "if \(\(\`$d\.Name -eq 'offsite'\) -and \(@\(Get-ChildItem -Path \`$x\.FullName -Filter '\*\.snapshot'" }).Count -eq 1) 'a) offsite: a dir without a snapshot file is never deleted'
+
+$t11root = Join-Path ([System.IO.Path]::GetTempPath()) ('qdrant-confirm-selftest-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Path $t11root -Force | Out-Null
+$fakeVerifier = Join-Path $t11root 'fake_sa_verify.ps1'
+$callLog = Join-Path $t11root 'verifier-calls.log'
+@'
+param([string]$SnapshotName = '', [long]$ExpectedSizeBytes = -1)
+Add-Content -LiteralPath (Join-Path $PSScriptRoot 'verifier-calls.log') -Value "$SnapshotName|$ExpectedSizeBytes" -Encoding utf8
+if ($SnapshotName -like 'ghost-*') { Write-Output 'SAVERIFY: ABSENT server-side'; exit 2 }
+if ($SnapshotName -like 'down-*') { Write-Output 'ERROR: appel Drive echoue (simulated)'; exit 3 }
+Write-Output 'SAVERIFY: OK'
+exit 0
+'@ | Set-Content -LiteralPath $fakeVerifier -Encoding utf8
+function New-FakeDay {
+    param([string]$Root, [string]$Day, [string]$File)
+    $p = Join-Path $Root $Day
+    New-Item -ItemType Directory -Path $p -Force | Out-Null
+    if ($File) { [System.IO.File]::WriteAllText((Join-Path $p $File), '12345') }   # 5 bytes, no BOM
+}
+New-FakeDay $t11root '2026-12-27' 'ok-2026-12-27.snapshot'
+New-FakeDay $t11root '2026-12-26' 'ghost-2026-12-26.snapshot'      # local file, ABSENT server-side
+New-FakeDay $t11root '2026-12-24' ''                                 # empty residue
+New-FakeDay $t11root '2026-12-21' 'down-2026-12-21.snapshot'       # verifier error (auth/network)
+New-FakeDay $t11root '2026-12-20' 'ok-2026-12-20.snapshot'
+$t11dirs = @(Get-ChildItem -Path $t11root -Directory | Where-Object { $_.Name -match '^\d{4}-\d{2}-\d{2}$' })
+# The unary comma + @() keeps ONE line an ARRAY: without it the caller receives a bare string
+# (Get-Content unrolls a one-line file) and $calls[0] is its first CHARACTER (measured 2026-12-28).
+function Get-VerifierCalls { if (Test-Path -LiteralPath $callLog) { return ,@((Get-Content -LiteralPath $callLog)) } else { return ,@() } }
+
+# b) confirmed: the verifier is called with the file NAME and its exact local size.
+$script:log = @()
+$s = Get-RetentionCopyConfirmation -Root $t11root -DirName '2026-12-27' -SaVerifyPath $fakeVerifier
+$calls = Get-VerifierCalls
+Assert (($s -is [string]) -and ($s -ceq 'confirmed')) "b) verifier exit 0 -> 'confirmed' (got '$s')"
+Assert (($calls.Count -eq 1) -and ($calls[0] -match 'ok-2026-12-27\.snapshot\|5$')) "b) called with the file name and its exact local size (got: $($calls -join ';')"
+Assert (@($script:log | Where-Object { $_ -match 'SA gate \(keep check 2026-12-27\): SAVERIFY: OK' }).Count -eq 1) 'b) the verifier answer is logged'
+# c) an empty dir is a residue: NO verifier call (nothing to confirm by name).
+$s = Get-RetentionCopyConfirmation -Root $t11root -DirName '2026-12-24' -SaVerifyPath $fakeVerifier
+Assert ($s -ceq 'nofile') "c) a dir without a snapshot file -> 'nofile' (got '$s')"
+Assert ((Get-VerifierCalls).Count -eq 1) "c) and the verifier is not called for it (got $((Get-VerifierCalls).Count) call(s))"
+# d) a file present locally but ABSENT (or divergent) server-side: NOT confirmed, flagged WARN.
+$script:log = @()
+$s = Get-RetentionCopyConfirmation -Root $t11root -DirName '2026-12-26' -SaVerifyPath $fakeVerifier
+Assert ($s -ceq 'unconfirmed') "d) verifier exit 2 (ABSENT / size divergent) -> 'unconfirmed' (got '$s')"
+Assert (@($script:log | Where-Object { $_ -match '^\[WARN\] SA gate \(keep check 2026-12-26\): copy NOT confirmed server-side \(rc=2\)' }).Count -eq 1) 'd) a WARN line names the copy and the code'
+# e) a verifier failure (auth / network) is NOT a confirmation.
+$s = Get-RetentionCopyConfirmation -Root $t11root -DirName '2026-12-21' -SaVerifyPath $fakeVerifier
+Assert ($s -ceq 'unconfirmed') "e) verifier exit 3 (auth/network) -> 'unconfirmed' (got '$s')"
+# f) the verifier itself missing: no throw, not confirmed.
+$s = Get-RetentionCopyConfirmation -Root $t11root -DirName '2026-12-27' -SaVerifyPath (Join-Path $t11root 'no-such-verifier.ps1')
+Assert ($s -ceq 'unconfirmed') "f) a missing verifier -> 'unconfirmed', no throw (got '$s')"
+# g) the local destination: the local file IS the copy, the verifier is never called.
+$n = (Get-VerifierCalls).Count
+$s = Get-RetentionCopyConfirmation -Root $t11root -DirName '2026-12-26' -SaVerifyPath ''
+Assert ($s -ceq 'confirmed') "g) local destination: a local file is confirmed (got '$s')"
+$s = Get-RetentionCopyConfirmation -Root $t11root -DirName '2026-12-24' -SaVerifyPath ''
+Assert ($s -ceq 'nofile') "g) local destination: an empty dir is a residue (got '$s')"
+Assert ((Get-VerifierCalls).Count -eq $n) 'g) local destination: no verifier call'
+
+# h) end to end through the keep-set builder: only CONFIRMED copies take a slot, the slot of an
+#    unconfirmed copy goes to the NEXT confirmed one, the residue takes none.
+Remove-Item -LiteralPath $callLog -Force -ErrorAction SilentlyContinue
+$oracle = { param($dirName) Get-RetentionCopyConfirmation -Root $t11root -DirName $dirName -SaVerifyPath $fakeVerifier }
+$unc = New-Object System.Collections.Generic.List[string]
+$r = @(Get-EveningPassOlderKept -DayDirs $t11dirs -RefDate '2026-12-28' -DailyKeep 3 -Verify $oracle -Unconfirmed $unc)
+Assert (($r -join ',') -ceq '2026-12-27,2026-12-20') "h) DailyKeep=3 -> the 2 newest CONFIRMED older copies, newest first (got '$($r -join ',')')"
+Assert (($unc -join ',') -ceq '2026-12-26,2026-12-21') "h) the unconfirmed copies are reported in order (got '$($unc -join ',')')"
+$calls = Get-VerifierCalls
+Assert ((($calls | ForEach-Object { ($_ -split '\|')[0] }) -join ',') -match 'ok-2026-12-27\.snapshot,ghost-2026-12-26\.snapshot,down-2026-12-21\.snapshot,ok-2026-12-20\.snapshot$') "h) 4 verifier calls, newest first, none for the residue (got: $($calls -join ';')"
+# i) an oracle that throws is not a confirmation (fail-safe), and costs no slot.
+$unc = New-Object System.Collections.Generic.List[string]
+$r = @(Get-EveningPassOlderKept -DayDirs $t11dirs -RefDate '2026-12-28' -DailyKeep 3 -Verify { param($dirName) throw 'boom' } -Unconfirmed $unc)
+Assert ($r.Count -eq 0) "i) a throwing oracle keeps nothing (got $($r.Count))"
+Assert ($unc.Count -eq 5) "i) and reports every dir as unconfirmed (got $($unc.Count))"
+# j) protected copies are never candidates...
+$keepP = New-Object System.Collections.Generic.HashSet[string]
+[void]$keepP.Add('2026-12-28'); [void]$keepP.Add('2026-12-27'); [void]$keepP.Add('2026-12-20')
+$protP = New-Object System.Collections.Generic.HashSet[string]
+[void]$protP.Add('2026-12-26'); [void]$protP.Add('2026-12-21')
+$c = @(Get-RetentionDeleteCandidates -DayDirs $t11dirs -Keep $keepP -RefDate '2026-12-28' -EveningPass $true -Protected $protP)
+Assert ((@($c | ForEach-Object { $_.Name }) -join ',') -ceq '2026-12-24') "j) with the protected set only the residue is a candidate (got: $((@($c | ForEach-Object { $_.Name }) | Sort-Object) -join ',')"
+# k) ...negative control: WITHOUT the protected set both unconfirmed copies WOULD be deleted.
+$c = @(Get-RetentionDeleteCandidates -DayDirs $t11dirs -Keep $keepP -RefDate '2026-12-28' -EveningPass $true)
+Assert (((@($c | ForEach-Object { $_.Name }) | Sort-Object) -join ',') -ceq '2026-12-21,2026-12-24,2026-12-26') "k) negative control: the unconfirmed copies are candidates without protection (got: $((@($c | ForEach-Object { $_.Name }) | Sort-Object) -join ',')"
+# l) the nightly pass honours the protected set too, keep set unchanged.
+$c = @(Get-RetentionDeleteCandidates -DayDirs $t11dirs -Keep $keepP -RefDate '2026-12-28' -EveningPass $false -Protected $protP)
+Assert (((@($c | ForEach-Object { $_.Name }) | Sort-Object) -join ',') -ceq '2026-12-24') "l) nightly pass: protected copies excluded there too (got: $((@($c | ForEach-Object { $_.Name }) | Sort-Object) -join ',')"
+
+if ($t11root.StartsWith([System.IO.Path]::GetTempPath()) -and (Test-Path -LiteralPath $t11root)) {
+    Remove-Item -LiteralPath $t11root -Recurse -Force
 }
 
 Write-Host ("{0} checks, {1} failure(s) under PowerShell {2}" -f $script:checks, $script:failures, $PSVersionTable.PSVersion)
