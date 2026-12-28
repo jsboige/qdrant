@@ -290,16 +290,23 @@ curl_secret api-key "$QDRANT__SERVICE__API_KEY" -k -X PUT 'https://students.qdra
 #### 2. Tests de performance
 
 ```bash
+# Le helper et la clé (mêmes deux lignes qu'au bloc précédent) :
+. myia_qdrant/scripts/lib/curl_secret_header.sh
+QDRANT__SERVICE__API_KEY="<YOUR_STUDENTS_API_KEY>"   # ou : source myia_qdrant/.env.students
+
 # Test de latence
 curl_secret api-key "$QDRANT__SERVICE__API_KEY" -k -o /dev/null -s -w "Total time: %{time_total}s\n" \
      https://students.qdrant.myia.io/
 
-# Test de charge (avec Apache Bench)
-# ⚠ Apache Bench place l'en-tête sur sa propre ligne de commande : la clé y serait lisible par
-# tous les processus du siège. Sur un poste Windows, n'utilisez `ab` qu'avec une clé jetable, ou
-# remplacez-le par une boucle `curl_secret`.
-ab -n 100 -c 10 -H "api-key: <YOUR_STUDENTS_API_KEY>" \
-   https://students.qdrant.myia.io/collections
+# Test de charge : 100 requêtes, 10 en parallèle.
+# ⚠ Apache Bench (`ab`) placerait l'en-tête sur sa propre ligne de commande : la clé y serait
+# lisible par tous les processus du poste. La boucle ci-dessous fait le même volume, sans clé
+# sur une ligne de commande.
+for i in $(seq 1 100); do
+  curl_secret api-key "$QDRANT__SERVICE__API_KEY" -k -s -o /dev/null \
+       https://students.qdrant.myia.io/collections &
+  if (( i % 10 == 0 )); then wait; fi
+done
 ```
 
 #### 3. Validation PowerShell
