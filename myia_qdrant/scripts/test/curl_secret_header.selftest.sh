@@ -20,12 +20,15 @@
 #       PowerShell available (pwsh 7, Windows PowerShell 5.1) — lists the fake collections, writes
 #       its JSON export, its key is on the command line of NO sampled process, and a wrong key
 #       ends the scan with exit 1 and the HTTP status in the message;
-#   T8  no live script under myia_qdrant/scripts/ (archive/ excepted) passes a secret header to an
-#       external program as an argument any more (two patterns, see P_ARGV and P_STRING);
+#   T8  no live file under myia_qdrant/scripts/ (archive/ excepted) passes or writes out a secret
+#       header as an argument any more (two patterns, see P_STRING and P_VARHDR; comment lines are
+#       ignored, a non-secret header with an interpolated value is not flagged);
 #   T9  CONTROL of T6: a script written in the former form, run the same way, HAS its key on the
 #       sampled command lines;
 #   T10 CONTROL of T4: the same value through a helper WITHOUT the escaping does not arrive intact;
-#   T11 CONTROL of T8: the patterns match a file written in the former forms.
+#   T11 CONTROL of T8: the patterns match a file written in the former forms;
+#   T12 CONTROL of T8: legitimate lines (non-secret header, in-process hashtables, the lowercase -h
+#       of other tools, a comment) are NOT flagged — the patterns do not cry wolf.
 #
 # Windows only: the probes read Win32_Process.CommandLine.
 # Usage:  bash myia_qdrant/scripts/test/curl_secret_header.selftest.sh   (from anywhere)
@@ -76,7 +79,8 @@ cleanup() {
            wrong.env scan_samples.txt scan_wrong_pwsh.txt scan_wrong_powershell.txt \
            scan_pwsh.txt scan_pwsh.txt.rc scan_powershell.txt scan_powershell.txt.rc \
            old_out.txt old_rc old_samples.txt \
-           ctl/scripts/former.sh old/myia_qdrant/.env.production \
+           ctl/scripts/former.sh ctl/scripts/legit.sh ctl/scripts/legit.ps1 \
+           old/myia_qdrant/.env.production \
            old/myia_qdrant/scripts/test/oldform.sh \
            tree/myia_qdrant/.env.production \
            tree/myia_qdrant/scripts/test/e2e_semantic_search.sh \
@@ -296,11 +300,12 @@ check "T4 escaping: quote and backslash arrive intact" test "$body" = "$VAL"
 curl_secret api-key "irrelevant" --max-time 3 "http://127.0.0.1:1/echo" >/dev/null 2>&1
 rc=$?
 check "T5 exit status: curl's failure propagates (rc=$rc != 0)" test "$rc" -ne 0
-before="$(n_requests)"
+before="$(grep -c '^GET /echo ' "$T/requests.log" 2>/dev/null || true)"
 curl_secret api-key $'two\nlines' --max-time 10 "$URL_A" >/dev/null 2>"$T/mut.err"
 rc=$?
+after="$(grep -c '^GET /echo ' "$T/requests.log" 2>/dev/null || true)"
 check "T5 line break in the value: refused with status 125 (rc=$rc)" test "$rc" = "125"
-check "T5 line break in the value: no request reached the server" test "$(n_requests)" = "$before"
+check "T5 line break in the value: no request reached the server (GET /echo before=$before after=$after)" test "$after" = "$before"
 grep -q 'line break' "$T/mut.err"
 check "T5 line break in the value: the refusal says why (stderr)" test "$?" = "0"
 
@@ -339,8 +344,8 @@ check "T6 e2e output: embedding dims=2560" grep -qF "embedding dims=2560" "$T/e2
 check "T6 e2e output: collection status=green points=123 dim=2560" grep -qF "collection status=green points=123 dim=2560" "$T/e2e_out.txt"
 check "T6 e2e output: got 5 results" grep -qF "got 5 results" "$T/e2e_out.txt"
 # The fake stack only answers 200 to the right keys: five requests, five 200, nothing else.
-check "T6 the fake stack answered 200 to the five e2e requests (and nothing else)" \
-  bash -c 'tail -n +$1 "$2" | grep -c " 200$" | grep -qx 5' _ "$((n0 + 1))" "$T/requests.log"
+check "T6 the fake stack saw exactly five requests from the e2e, all answered 200" \
+  bash -c 'tail -n +$1 "$2" | grep -c " 200$" | grep -qx 5 && [ "$(tail -n +$1 "$2" | wc -l)" -eq 5 ]' _ "$((n0 + 1))" "$T/requests.log"
 
 n_curl="$(grep -c curl "$T/e2e_samples.txt" 2>/dev/null || true)"
 check "T6 sampler saw curl command lines during the run (n=${n_curl:-0} >= 5)" test "${n_curl:-0}" -ge 5
@@ -408,18 +413,29 @@ for shell_exe in $scan_shells; do
   refute "$label: the refused key is not echoed" grep -qF -- "$FAKE_WRONG_KEY" "$out"
 done
 
-# ---- T8: no live script passes a secret header to an external program as an argument ----
+# ---- T8: no live file passes or writes out a secret header as an argument ----------------
+# Two patterns over every text file (binary files skipped), comment lines ignored:
+#   P_STRING — a "<secret-looking header name>: …$variable" string, wherever it stands: the direct
+#              form in any quoting style, the `hdr="api-key: $KEY"` indirection, a key echoed out;
+#   P_VARHDR — a curl option -H / --header whose WHOLE value is a variable (`-H "$hdr"`,
+#              `--header=$AUTH`, `-H $AUTH`). Case-sensitive on the option, so `grep -h`, `tar -h`
+#              are not options of that kind. A non-secret header with an interpolated value
+#              (`-H "X-Request-Id: $REQ_ID"`) is not flagged (T12).
 printf -v QC '["\x27"]'      # the class ["']
 printf -v NQC '[^\x27"]'     # the class [^'"]
-P_ARGV="(-H|--header) +${QC}${NQC}*\\$\\{?[A-Za-z_]"                                      # a header argument that interpolates a variable
-P_STRING="(api-key|apikey|x-api-key|authorization)${QC}?[[:space:]]*:${NQC}*\\$\\{?[A-Za-z_]"  # a "Name: $variable" header string
-secret_argv_hits() {  # prints the offending lines under the root given
-  grep -rniE --include='*.sh' --include='*.ps1' --include='*.py' --exclude-dir=archive \
-    --exclude='curl_secret_header.selftest.sh' -e "$P_ARGV" -e "$P_STRING" "$1" 2>/dev/null
+P_STRING="(api[-_]?key|authorization|cookie|access[-_]?token|auth[-_]?token|secret[-_]?key|client[-_]?secret|x-[a-z0-9-]*(key|token|auth|secret))${QC}?[[:space:]]*:${NQC}*\\$\\{?[A-Za-z_]"
+P_VARHDR="(^|[[:space:]])(-H|--header)( +|=)${QC}?\\$\\{?[A-Za-z_]"
+COMMENT_LINE=":[0-9]+:[[:space:]]*(#|//)"   # "<path>:<line>:<content>" whose content is a comment
+EXCL=(--exclude-dir=archive --exclude='curl_secret_header.selftest.sh')
+secret_argv_hits() {  # prints the offending "<path>:<line>:<content>" lines under the root given
+  {
+    grep -rniEI "${EXCL[@]}" -e "$P_STRING" "$1" 2>/dev/null
+    grep -rnEI "${EXCL[@]}" -e "$P_VARHDR" "$1" 2>/dev/null
+  } | grep -vE "$COMMENT_LINE"
 }
-nfiles="$(find "$HERE/.." -type f \( -name '*.sh' -o -name '*.ps1' -o -name '*.py' \) -not -path '*/archive/*' | wc -l | tr -d ' ')"
+nfiles="$(find "$HERE/.." -type f -not -path '*/archive/*' | wc -l | tr -d ' ')"
 hits="$(secret_argv_hits "$HERE/..")"
-check "T8 no live script passes a secret header to an external program as an argument (scanned $nfiles files)" test -z "$hits"
+check "T8 no live file passes or writes out a secret header as an argument (scanned $nfiles files under myia_qdrant/scripts/, archive/ excepted)" test -z "$hits"
 if [[ -n "$hits" ]]; then
   echo "$hits" | cut -c1-200 | sed 's/^/       /'
 fi
@@ -453,7 +469,7 @@ grep -v 'value=\${value' "$LIB" | sed 's/^curl_secret() {/curl_secret_noescape()
 ( . "$T/lib_noescape.sh"; : > "$T/release"; curl_secret_noescape X-Value "$VAL" --max-time 30 "$URL_X" ) > "$T/mut.txt" 2>/dev/null
 check "T10 control: without the escaping the value does NOT arrive intact" test "$(cat "$T/mut.txt")" != "$VAL"
 
-# ---- T11: CONTROL of T8 — the patterns match the former forms ----
+# ---- T11: CONTROL of T8 — the patterns match the former forms ----------------
 mkdir -p "$T/ctl/scripts"
 cat > "$T/ctl/scripts/former.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -464,9 +480,31 @@ hdr="api-key: $KEY"
 curl -s -H "$hdr" "$URL"
 curl -s -H "Authorization: $TOKEN" "$URL"
 curl -s -H "X-Key: ${KEY}" "$URL"
+curl -s --header="$AUTH" "$URL"
+curl -s -H $AUTH "$URL"
 EOF
-n_ctl="$(secret_argv_hits "$T/ctl" | grep -c . )"
-check "T11 control: the patterns match a file written in the former forms (n=$n_ctl of 6 lines)" test "$n_ctl" -ge "6"
+n_ctl="$(secret_argv_hits "$T/ctl" | grep -c .)"
+check "T11 control: the patterns match a file written in the former forms (n=$n_ctl of 8 lines)" test "$n_ctl" -ge "8"
+
+# ---- T12: CONTROL of T8 — legitimate lines are NOT flagged --------------------
+cat > "$T/ctl/scripts/legit.sh" <<'EOF'
+#!/usr/bin/env bash
+# the former form was: curl -H "api-key: $KEY"  (a comment: ignored)
+curl -s -H "Content-Type: application/json" "$URL"
+curl -s -H "X-Request-Id: $REQ_ID" "$URL"
+grep -h "$pattern" file
+tar -h "$x" archive.tar
+EOF
+cat > "$T/ctl/scripts/legit.ps1" <<'EOF'
+$headers = @{ 'api-key' = $apiKey }
+$h2 = @{ Authorization = "Bearer $token" }
+$r = Invoke-RestMethod -Uri $u -Headers @{ 'api-key' = $apiKey } -TimeoutSec 30
+EOF
+legit_hits="$(secret_argv_hits "$T/ctl/scripts" | grep -v 'former.sh')"
+check "T12 control: legitimate lines are not flagged (non-secret header, in-process hashtables, lowercase -h of other tools, comments)" test -z "$legit_hits"
+if [[ -n "$legit_hits" ]]; then
+  echo "$legit_hits" | cut -c1-200 | sed 's/^/       /'
+fi
 
 echo ""
 echo "curl_secret selftest: $checks checks, $failc failure(s)"

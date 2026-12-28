@@ -14,6 +14,7 @@
 #   4 = search returned no results
 #   5 = search latency too high (>3s)
 #   6 = helper lib/curl_secret_header.sh missing (no request is made)
+#   125 = the helper refused a header name or value holding a line break (no request is made)
 
 set -euo pipefail
 
@@ -38,7 +39,9 @@ if [[ ! -f "$ENV_FILE" ]]; then
 fi
 
 # Sourced WITHOUT allexport: the values stay shell variables, so no child process carries them
-# in its environment block.
+# in its environment block. Side effect: the variables of the env file are NOT inherited by curl
+# either (a proxy or a CA path declared there would not reach it) — the endpoints used here are
+# reached directly.
 source "$ENV_FILE"
 
 QUERY="${1:-binary quantization performance}"

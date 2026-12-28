@@ -9,6 +9,10 @@
 # inaccessible (HTTP, délai, réseau — le message porte la cause). Depuis le 28/12/2026 une erreur
 # HTTP comme un 401 arrête le script avec le code 1 ; avant (curl, statut non contrôlé), elle
 # affichait « 0 collections trouvées » et rendait le code 0. Chaque requête est bornée à 30 s.
+# Écarts assumés par rapport au curl précédent (comportement documenté des deux outils, non mesuré
+# ici) : Invoke-RestMethod suit les redirections et passe par le proxy configuré sur le système,
+# où curl sans -L ne suivait pas et ne lit que ses variables d'environnement ; son User-Agent
+# n'est plus « curl/x.y ». La clé, elle, reste dans ce processus — jamais sur une ligne de commande.
 
 param(
     [string]$EnvFile = "",
