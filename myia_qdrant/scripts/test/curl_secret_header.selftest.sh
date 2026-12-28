@@ -21,8 +21,8 @@
 #       its JSON export, its key is on the command line of NO sampled process, and a wrong key
 #       ends the scan with exit 1 and the HTTP status in the message;
 #   T8  no live file under myia_qdrant/scripts/ (archive/ excepted) passes or writes out a secret
-#       header as an argument any more (two patterns, see P_STRING and P_VARHDR; comment lines are
-#       ignored, a non-secret header with an interpolated value is not flagged);
+#       header as an argument any more (three patterns, see P_STRING, P_VARHDR and P_SUBST; comment
+#       lines are ignored, a non-secret header with an interpolated value is not flagged);
 #   T9  CONTROL of T6: a script written in the former form, run the same way, HAS its key on the
 #       sampled command lines;
 #   T10 CONTROL of T4: the same value through a helper WITHOUT the escaping does not arrive intact;
@@ -420,20 +420,24 @@ done
 #   P_VARHDR — a curl option -H / --header whose WHOLE value is a variable (`-H "$hdr"`,
 #              `--header=$AUTH`, `-H $AUTH`). Case-sensitive on the option, so `grep -h`, `tar -h`
 #              are not options of that kind. A non-secret header with an interpolated value
-#              (`-H "X-Request-Id: $REQ_ID"`) is not flagged (T12).
+#              (`-H "X-Request-Id: $REQ_ID"`) is not flagged (T12);
+#   P_SUBST — an option -H / --header whose value is a command substitution or a backtick
+#              (`-H "$(printf 'api-key: %s' "$KEY")"`): the result lands on curl's command line.
 printf -v QC '["\x27"]'      # the class ["']
 printf -v NQC '[^\x27"]'     # the class [^'"]
 P_STRING="(api[-_]?key|authorization|cookie|access[-_]?token|auth[-_]?token|secret[-_]?key|client[-_]?secret|x-[a-z0-9-]*(key|token|auth|secret))${QC}?[[:space:]]*:${NQC}*\\$\\{?[A-Za-z_]"
 P_VARHDR="(^|[[:space:]])(-H|--header)( +|=)${QC}?\\$\\{?[A-Za-z_]"
+printf -v P_SUBST "(^|[[:space:]])(-H|--header)( +|=)${QC}?(\\$\\(|\x60)"
 COMMENT_LINE=":[0-9]+:[[:space:]]*(#|//)"   # "<path>:<line>:<content>" whose content is a comment
 EXCL=(--exclude-dir=archive --exclude='curl_secret_header.selftest.sh')
 secret_argv_hits() {  # prints the offending "<path>:<line>:<content>" lines under the root given
   {
     grep -rniEI "${EXCL[@]}" -e "$P_STRING" "$1" 2>/dev/null
     grep -rnEI "${EXCL[@]}" -e "$P_VARHDR" "$1" 2>/dev/null
+    grep -rnEI "${EXCL[@]}" -e "$P_SUBST" "$1" 2>/dev/null
   } | grep -vE "$COMMENT_LINE"
 }
-nfiles="$(find "$HERE/.." -type f -not -path '*/archive/*' | wc -l | tr -d ' ')"
+nfiles="$(find "$HERE/.." -type f -not -path '*/archive/*' -not -name 'curl_secret_header.selftest.sh' | wc -l | tr -d ' ')"
 hits="$(secret_argv_hits "$HERE/..")"
 check "T8 no live file passes or writes out a secret header as an argument (scanned $nfiles files under myia_qdrant/scripts/, archive/ excepted)" test -z "$hits"
 if [[ -n "$hits" ]]; then
@@ -482,9 +486,12 @@ curl -s -H "Authorization: $TOKEN" "$URL"
 curl -s -H "X-Key: ${KEY}" "$URL"
 curl -s --header="$AUTH" "$URL"
 curl -s -H $AUTH "$URL"
+curl -s -H "$(printf 'api-key: %s' "$KEY")" "$URL"
+curl -s --header="$(build_auth "$TOKEN")" "$URL"
+curl -s -H `printf 'api-key: %s' "$KEY"` "$URL"
 EOF
 n_ctl="$(secret_argv_hits "$T/ctl" | grep -c .)"
-check "T11 control: the patterns match a file written in the former forms (n=$n_ctl of 8 lines)" test "$n_ctl" -ge "8"
+check "T11 control: the patterns match a file written in the former forms (n=$n_ctl of 11 lines)" test "$n_ctl" -ge "11"
 
 # ---- T12: CONTROL of T8 — legitimate lines are NOT flagged --------------------
 cat > "$T/ctl/scripts/legit.sh" <<'EOF'
@@ -494,6 +501,8 @@ curl -s -H "Content-Type: application/json" "$URL"
 curl -s -H "X-Request-Id: $REQ_ID" "$URL"
 grep -h "$pattern" file
 tar -h "$x" archive.tar
+stamp="$(date -u +%s)"
+curl -s -H "X-Trace: $(date -u +%s)" "$URL"
 EOF
 cat > "$T/ctl/scripts/legit.ps1" <<'EOF'
 $headers = @{ 'api-key' = $apiKey }
