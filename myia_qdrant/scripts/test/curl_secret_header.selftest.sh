@@ -443,7 +443,10 @@ COMMENT_LINE=":[0-9]+:[[:space:]]*(#|//)"   # "<path>:<line>:<content>" whose co
 # (historical, not to be run): archive/, diagnostics/ (the 2025 reports), docs/diagnostics/,
 # reports/ (the benches), backups/ (logs), logs/ (the runtime logs). The live read-only analysers
 # under scripts/diagnostics/ ARE scanned, as a second root: --exclude-dir takes them out with the
-# dated ones (it filters the command-line root too, when the root is itself named diagnostics).
+# dated ones (it filters the command-line root too, when the root is itself named diagnostics —
+# hence the '/.' on the second root: its basename is then '.', so the 28 direct analysers are
+# traversed while a nested diagnostics/ inside them is not). The count and the traversal must
+# agree, file for file, in every checkout.
 # The SECRET CARRIERS are excepted too (.env*, .gdrive_*.json): the scan prints the lines it
 # matches, so a match inside a credential file would print a secret. Those files are gitignored
 # and never committed — the net has nothing to teach there (control T13).
@@ -453,7 +456,8 @@ EXCL=(--exclude-dir=archive --exclude-dir=reports --exclude-dir=backups --exclud
       --exclude-dir=logs --exclude-dir=__pycache__ --exclude='.env*' --exclude='.gdrive_*'
       --exclude='curl_secret_header.selftest.sh')
 EXCL_LIVE=(--exclude-dir=archive --exclude-dir=reports --exclude-dir=backups --exclude-dir=logs
-      --exclude-dir=__pycache__ --exclude='.env*' --exclude='.gdrive_*'
+      --exclude-dir=__pycache__ --exclude-dir=diagnostics
+      --exclude='.env*' --exclude='.gdrive_*'
       --exclude='curl_secret_header.selftest.sh')
 secret_argv_hits() {  # secret_argv_hits <root> <exclusion-array-name>: prints the offending
   local root="$1" excl_name="$2"   # "<path>:<line>:<content>" lines under the root given
@@ -473,7 +477,7 @@ nfiles="$( { find "$SCAN_ROOT" -type f -not -path '*/archive/*' -not -path '*/re
   find "$SCAN_ROOT2" -type f -not -path "$SCAN_ROOT2/diagnostics/*" -not -path '*/__pycache__/*' \
     -not -name '.env*' -not -name '.gdrive_*' \
     -not -name 'curl_secret_header.selftest.sh'; } | wc -l | tr -d ' ')"
-hits="$( { secret_argv_hits "$SCAN_ROOT" EXCL; secret_argv_hits "$SCAN_ROOT2" EXCL_LIVE; } | sort -u)"
+hits="$( { secret_argv_hits "$SCAN_ROOT" EXCL; secret_argv_hits "$SCAN_ROOT2/." EXCL_LIVE; } | sort -u)"
 check "T8 no live file passes or writes out a secret header as an argument (scanned $nfiles files under myia_qdrant/, dated records and secret carriers excepted)" test -z "$hits"
 if [[ -n "$hits" ]]; then
   echo "$hits" | cut -c1-200 | sed 's/^/       /'
