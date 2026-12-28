@@ -429,17 +429,33 @@ P_STRING="(api[-_]?key|authorization|cookie|access[-_]?token|auth[-_]?token|secr
 P_VARHDR="(^|[[:space:]])(-H|--header)( +|=)${QC}?\\$\\{?[A-Za-z_]"
 printf -v P_SUBST "(^|[[:space:]])(-H|--header)( +|=)${QC}?(\\$\\(|\x60)"
 COMMENT_LINE=":[0-9]+:[[:space:]]*(#|//)"   # "<path>:<line>:<content>" whose content is a comment
-EXCL=(--exclude-dir=archive --exclude='curl_secret_header.selftest.sh')
-secret_argv_hits() {  # prints the offending "<path>:<line>:<content>" lines under the root given
+# The scan covers the WHOLE MyIA tree, not only the scripts: a former form left in a live guide is
+# as harmful as one in a script — the guide is what people copy. Dated records are excepted
+# (historical, not to be run): archive/, diagnostics/ (the 2025 reports), docs/diagnostics/,
+# reports/ (the benches), backups/ (logs). The live read-only analysers under
+# scripts/diagnostics/ ARE scanned, as a second root: --exclude-dir takes them out with the
+# dated ones (it filters the command-line root too, when the root is itself named diagnostics).
+SCAN_ROOT="$(cd "$HERE/../.." && pwd)"   # canonical path
+SCAN_ROOT2="$SCAN_ROOT/scripts/diagnostics"
+EXCL=(--exclude-dir=archive --exclude-dir=reports --exclude-dir=backups --exclude-dir=diagnostics
+      --exclude='curl_secret_header.selftest.sh')
+EXCL_LIVE=(--exclude-dir=archive --exclude-dir=reports --exclude-dir=backups
+      --exclude='curl_secret_header.selftest.sh')
+secret_argv_hits() {  # secret_argv_hits <root> <exclusion-array-name>: prints the offending
+  local root="$1" excl_name="$2"   # "<path>:<line>:<content>" lines under the root given
+  local -n ex="$excl_name"
   {
-    grep -rniEI "${EXCL[@]}" -e "$P_STRING" "$1" 2>/dev/null
-    grep -rnEI "${EXCL[@]}" -e "$P_VARHDR" "$1" 2>/dev/null
-    grep -rnEI "${EXCL[@]}" -e "$P_SUBST" "$1" 2>/dev/null
+    grep -rniEI "${ex[@]}" -e "$P_STRING" "$root" 2>/dev/null
+    grep -rnEI "${ex[@]}" -e "$P_VARHDR" "$root" 2>/dev/null
+    grep -rnEI "${ex[@]}" -e "$P_SUBST" "$root" 2>/dev/null
   } | grep -vE "$COMMENT_LINE"
 }
-nfiles="$(find "$HERE/.." -type f -not -path '*/archive/*' -not -name 'curl_secret_header.selftest.sh' | wc -l | tr -d ' ')"
-hits="$(secret_argv_hits "$HERE/..")"
-check "T8 no live file passes or writes out a secret header as an argument (scanned $nfiles files under myia_qdrant/scripts/, archive/ excepted)" test -z "$hits"
+nfiles="$( { find "$SCAN_ROOT" -type f -not -path '*/archive/*' -not -path '*/reports/*' \
+    -not -path '*/backups/*' -not -path '*/diagnostics/*' \
+    -not -name 'curl_secret_header.selftest.sh'
+  find "$SCAN_ROOT2" -type f -not -name 'curl_secret_header.selftest.sh'; } | wc -l | tr -d ' ')"
+hits="$( { secret_argv_hits "$SCAN_ROOT" EXCL; secret_argv_hits "$SCAN_ROOT2" EXCL_LIVE; } | sort -u)"
+check "T8 no live file passes or writes out a secret header as an argument (scanned $nfiles files under myia_qdrant/, dated records excepted)" test -z "$hits"
 if [[ -n "$hits" ]]; then
   echo "$hits" | cut -c1-200 | sed 's/^/       /'
 fi
@@ -490,7 +506,7 @@ curl -s -H "$(printf 'api-key: %s' "$KEY")" "$URL"
 curl -s --header="$(build_auth "$TOKEN")" "$URL"
 curl -s -H `printf 'api-key: %s' "$KEY"` "$URL"
 EOF
-n_ctl="$(secret_argv_hits "$T/ctl" | grep -c .)"
+n_ctl="$(secret_argv_hits "$T/ctl" EXCL | grep -c .)"
 check "T11 control: the patterns match a file written in the former forms (n=$n_ctl of 11 lines)" test "$n_ctl" -ge "11"
 
 # ---- T12: CONTROL of T8 — legitimate lines are NOT flagged --------------------
@@ -509,7 +525,7 @@ $headers = @{ 'api-key' = $apiKey }
 $h2 = @{ Authorization = "Bearer $token" }
 $r = Invoke-RestMethod -Uri $u -Headers @{ 'api-key' = $apiKey } -TimeoutSec 30
 EOF
-legit_hits="$(secret_argv_hits "$T/ctl/scripts" | grep -v 'former.sh')"
+legit_hits="$(secret_argv_hits "$T/ctl/scripts" EXCL | grep -v 'former.sh')"
 check "T12 control: legitimate lines are not flagged (non-secret header, in-process hashtables, lowercase -h of other tools, comments)" test -z "$legit_hits"
 if [[ -n "$legit_hits" ]]; then
   echo "$legit_hits" | cut -c1-200 | sed 's/^/       /'
