@@ -48,6 +48,14 @@
     of the newest DELIVERED copy the pass may verify and keep. Default 36 (since 2026-12-25 the
     day's copy lands after the last sweep of the day, so "a dir named today" could never pass).
 
+.PARAMETER DailyKeep
+    Number of most recent daily copies kept, per destination. Default 1 (user ruling 2026-11-17).
+    Honoured by BOTH passes since 2026-12-28: the nightly pass keeps the DailyKeep newest dirs; the
+    evening pass (-RetentionOnly) keeps the verified reference copy plus the DailyKeep - 1 newest
+    DELIVERED copies older than it. Until then the evening pass kept the reference copy alone and
+    ignored this value — measured 2026-12-28: with -DailyKeep 3 the same 13 deletions as with the
+    default, in a path that deletes permanently.
+
 .NOTES
     API key read from myia_qdrant/.env.production (QDRANT__SERVICE__API_KEY). Never printed.
     Sister restore: qdrant_snapshot_restore.ps1
@@ -384,6 +392,26 @@ function Get-RetentionDeleteCandidates {
     return @($DayDirs | Where-Object { -not $Keep.Contains($_.Name) })
 }
 # ---- END Get-RetentionDeleteCandidates ----
+
+function Get-EveningPassOlderKept {
+    # Evening pass (-RetentionOnly), since 2026-12-28: the DailyKeep - 1 newest DELIVERED copies
+    # STRICTLY OLDER than the reference date. The pass used to keep the reference copy alone and to
+    # ignore -DailyKeep (measured 2026-12-28: the same 13 deletions with -DailyKeep 3 as with the
+    # default). A dir without a .snapshot file (residue of an aborted upload) is not a copy and
+    # never counts. Returns nothing for DailyKeep <= 1, i.e. the historical behaviour.
+    param([object[]]$DayDirs, [string]$RefDate, [int]$DailyKeep)
+    $n = $DailyKeep - 1
+    if ($n -le 0) { return }
+    $kept = New-Object System.Collections.Generic.List[string]
+    foreach ($dir in @($DayDirs | Where-Object { $_.Name -lt $RefDate } | Sort-Object Name -Descending)) {
+        $file = @(Get-ChildItem -Path $dir.FullName -Filter '*.snapshot' -File -ErrorAction SilentlyContinue)
+        if ($file.Count -eq 0) { continue }
+        $kept.Add($dir.Name)
+        if ($kept.Count -ge $n) { break }
+    }
+    return $kept.ToArray()
+}
+# ---- END Get-EveningPassOlderKept ----
 
 $refDate = $today
 $eveningPassSkip = $false
@@ -864,6 +892,10 @@ foreach ($d in $destinations) {
         # newest DIR: the next night's run creates the day's dir while its upload is still in
         # flight (measured 2026-12-24: dir created ~10:30 local, UPLOAD_DONE 22:52 local).
         [void]$keep.Add($refDate)
+        # 2026-12-28: -DailyKeep is honoured here too — the DailyKeep - 1 newest delivered copies
+        # older than the reference join the keep set (before: silently ignored).
+        foreach ($olderKept in @(Get-EveningPassOlderKept -DayDirs @($dayDirs) -RefDate $refDate -DailyKeep $DailyKeep)) { [void]$keep.Add($olderKept) }
+        Write-Log "EVENING-PASS keep set (DailyKeep=$DailyKeep): $(@($keep | Sort-Object -Descending) -join ', ')"
     } else {
         foreach ($x in ($dayDirs | Sort-Object Name -Descending | Select-Object -First $DailyKeep)) { [void]$keep.Add($x.Name) }
     }

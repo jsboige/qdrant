@@ -33,6 +33,10 @@
           time. The evening pass now targets the NEWEST DELIVERED copy within -RetentionRefMaxAgeHours;
           a stale delivery is refused, the SA GATE still verifies the reference server-side, and only
           the dirs STRICTLY OLDER than it are deletion candidates (nightly rule unchanged).
+      T10 EVENING-PASS KEEP SET (2026-12-28): -DailyKeep was IGNORED by the evening pass — with
+          -DailyKeep 3 the dry-run rendered the same 13 deletions as with the default, in a path that
+          deletes PERMANENTLY. The DailyKeep - 1 newest DELIVERED copies older than the reference now
+          join the keep set; an empty residue dir is not a copy and never takes a slot.
     Extraction = text between two unique WHOLE lines of the script, so a refactor that moves or
     re-indents a block fails loudly here instead of silently testing stale code.
 
@@ -637,6 +641,71 @@ Assert (($c.Count -eq 1) -and ($c[0].Name -eq '2026-12-20')) "l) one dir in, one
 
 if ($t9root.StartsWith([System.IO.Path]::GetTempPath()) -and (Test-Path -LiteralPath $t9root)) {
     Remove-Item -LiteralPath $t9root -Recurse -Force
+}
+
+Write-Host 'T10 EVENING-PASS KEEP SET (2026-12-28: -DailyKeep was IGNORED by the evening pass)'
+# Measured 2026-12-28: with 14 dated copies off site, the dry-run of -RetentionOnly rendered the
+# SAME "13 would delete, kept=1" with -DailyKeep 3 as with the default: the evening pass kept the
+# reference copy alone and never read the parameter, in a path that deletes PERMANENTLY. The
+# DailyKeep - 1 newest DELIVERED copies older than the reference now join the keep set. The
+# function under test is the REAL code, extracted from the script.
+$t10 = Get-Block 'function Get-EveningPassOlderKept {' '# ---- END Get-EveningPassOlderKept ----'
+Assert ($t10 -match '(?s)^function Get-EveningPassOlderKept \{.*\}\s*$') 'a) Get-EveningPassOlderKept extracted whole'
+Assert (@($lines | Where-Object { $_ -match 'Get-EveningPassOlderKept -DayDirs @\(\$dayDirs\) -RefDate \$refDate -DailyKeep \$DailyKeep' }).Count -eq 1) 'a) the evening pass adds the older kept copies to its keep set'
+Assert (@($lines | Where-Object { $_ -match '^\s+\[void\]\$keep\.Add\(\$refDate\)\s*$' }).Count -eq 1) 'a) the reference copy is still added first'
+. ([scriptblock]::Create($t10))
+
+$t10root = Join-Path ([System.IO.Path]::GetTempPath()) ('qdrant-keepset-selftest-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+# The offsite root as the evening sweep of 2026-12-28 sees it: the delivered reference copy (28/12),
+# two older delivered copies, an EMPTY residue of an aborted upload (24/12), two older delivered
+# copies and one much older one.
+foreach ($day in @('2026-12-28', '2026-12-27', '2026-12-26', '2026-12-24', '2026-12-21', '2026-12-20', '2026-12-11')) {
+    New-Item -ItemType Directory -Path (Join-Path $t10root $day) -Force | Out-Null
+}
+foreach ($day in @('2026-12-28', '2026-12-27', '2026-12-26', '2026-12-21', '2026-12-20', '2026-12-11')) {
+    Set-Content -LiteralPath (Join-Path $t10root "$day\c-1-$day-01-17-13-0.snapshot") -Value 'fake' -Encoding utf8
+}
+$t10dirs = @(Get-ChildItem -Path $t10root -Directory | Where-Object { $_.Name -match '^\d{4}-\d{2}-\d{2}$' })
+
+# b) DailyKeep = 1 (the default): nothing older is kept — the historical behaviour.
+$r = @(Get-EveningPassOlderKept -DayDirs $t10dirs -RefDate '2026-12-28' -DailyKeep 1)
+Assert ($r.Count -eq 0) "b) DailyKeep=1 -> nothing older kept (got $($r.Count))"
+# c) DailyKeep = 3: the 2 newest delivered copies older than the reference.
+$r = @(Get-EveningPassOlderKept -DayDirs $t10dirs -RefDate '2026-12-28' -DailyKeep 3)
+Assert ((($r | Sort-Object) -join ',') -eq '2026-12-26,2026-12-27') "c) DailyKeep=3 -> the 2 newest delivered older copies (got '$($r -join ',')')"
+# d) DailyKeep = 4: the empty residue (24/12) is NOT a copy and does not take a slot.
+$r = @(Get-EveningPassOlderKept -DayDirs $t10dirs -RefDate '2026-12-28' -DailyKeep 4)
+Assert ((($r | Sort-Object) -join ',') -eq '2026-12-21,2026-12-26,2026-12-27') "d) an empty residue dir never counts as a copy (got '$($r -join ',')')"
+# e) DailyKeep larger than the number of delivered copies: all of them are kept, no throw.
+$r = @(Get-EveningPassOlderKept -DayDirs $t10dirs -RefDate '2026-12-28' -DailyKeep 10)
+Assert ((($r | Sort-Object) -join ',') -eq '2026-12-11,2026-12-20,2026-12-21,2026-12-26,2026-12-27') "e) DailyKeep=10 -> every delivered older copy (got '$($r -join ',')')"
+# f) DailyKeep <= 0: nothing kept, no throw (the parameter is never negative in practice).
+$r = @(Get-EveningPassOlderKept -DayDirs $t10dirs -RefDate '2026-12-28' -DailyKeep 0)
+Assert ($r.Count -eq 0) "f) DailyKeep=0 -> nothing kept (got $($r.Count))"
+# g) a dir NEWER than the reference is never in the result.
+$r = @(Get-EveningPassOlderKept -DayDirs $t10dirs -RefDate '2026-12-27' -DailyKeep 3)
+Assert ((($r | Sort-Object) -join ',') -eq '2026-12-21,2026-12-26') "g) only the dirs strictly older than the reference (got '$($r -join ',')')"
+# the function returns them NEWEST FIRST (the order the keep set is built in).
+Assert (($r -join ',') -eq '2026-12-26,2026-12-21') "g) the kept copies come newest first (got '$($r -join ',')')"
+# h) no day dir at all -> nothing kept, no throw.
+$r = @(Get-EveningPassOlderKept -DayDirs @() -RefDate '2026-12-28' -DailyKeep 3)
+Assert ($r.Count -eq 0) "h) no day dir -> nothing kept (got $($r.Count))"
+# i) end to end on the REAL keep set: with DailyKeep=3 the candidates are the older dirs minus the
+#    2 kept copies; with DailyKeep=1 the historical 13-candidate shape is unchanged.
+$keep3 = New-Object System.Collections.Generic.HashSet[string]
+[void]$keep3.Add('2026-12-28')
+foreach ($x in @(Get-EveningPassOlderKept -DayDirs $t10dirs -RefDate '2026-12-28' -DailyKeep 3)) { [void]$keep3.Add($x) }
+$c = @(Get-RetentionDeleteCandidates -DayDirs $t10dirs -Keep $keep3 -RefDate '2026-12-28' -EveningPass $true)
+$cNames = ((@($c | ForEach-Object { $_.Name }) | Sort-Object) -join ',')
+Assert ($cNames -eq '2026-12-11,2026-12-20,2026-12-21,2026-12-24') "i) DailyKeep=3 -> the 4 older dirs outside the keep set (got '$cNames')"
+$keep1 = New-Object System.Collections.Generic.HashSet[string]
+[void]$keep1.Add('2026-12-28')
+$c = @(Get-RetentionDeleteCandidates -DayDirs $t10dirs -Keep $keep1 -RefDate '2026-12-28' -EveningPass $true)
+$cNames = ((@($c | ForEach-Object { $_.Name }) | Sort-Object) -join ',')
+Assert ($cNames -eq '2026-12-11,2026-12-20,2026-12-21,2026-12-24,2026-12-26,2026-12-27') "i) DailyKeep=1 -> the historical shape (got '$cNames')"
+
+if ($t10root.StartsWith([System.IO.Path]::GetTempPath()) -and (Test-Path -LiteralPath $t10root)) {
+    Remove-Item -LiteralPath $t10root -Recurse -Force
 }
 
 Write-Host ("{0} checks, {1} failure(s) under PowerShell {2}" -f $script:checks, $script:failures, $PSVersionTable.PSVersion)
