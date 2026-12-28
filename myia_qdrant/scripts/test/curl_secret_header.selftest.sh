@@ -441,14 +441,19 @@ COMMENT_LINE=":[0-9]+:[[:space:]]*(#|//)"   # "<path>:<line>:<content>" whose co
 # The scan covers the WHOLE MyIA tree, not only the scripts: a former form left in a live guide is
 # as harmful as one in a script — the guide is what people copy. Dated records are excepted
 # (historical, not to be run): archive/, diagnostics/ (the 2025 reports), docs/diagnostics/,
-# reports/ (the benches), backups/ (logs). The live read-only analysers under
-# scripts/diagnostics/ ARE scanned, as a second root: --exclude-dir takes them out with the
+# reports/ (the benches), backups/ (logs), logs/ (the runtime logs). The live read-only analysers
+# under scripts/diagnostics/ ARE scanned, as a second root: --exclude-dir takes them out with the
 # dated ones (it filters the command-line root too, when the root is itself named diagnostics).
+# The SECRET CARRIERS are excepted too (.env*, .gdrive_*.json): the scan prints the lines it
+# matches, so a match inside a credential file would print a secret. Those files are gitignored
+# and never committed — the net has nothing to teach there (control T13).
 SCAN_ROOT="$(cd "$HERE/../.." && pwd)"   # canonical path
 SCAN_ROOT2="$SCAN_ROOT/scripts/diagnostics"
 EXCL=(--exclude-dir=archive --exclude-dir=reports --exclude-dir=backups --exclude-dir=diagnostics
+      --exclude-dir=logs --exclude-dir=__pycache__ --exclude='.env*' --exclude='.gdrive_*'
       --exclude='curl_secret_header.selftest.sh')
-EXCL_LIVE=(--exclude-dir=archive --exclude-dir=reports --exclude-dir=backups
+EXCL_LIVE=(--exclude-dir=archive --exclude-dir=reports --exclude-dir=backups --exclude-dir=logs
+      --exclude-dir=__pycache__ --exclude='.env*' --exclude='.gdrive_*'
       --exclude='curl_secret_header.selftest.sh')
 secret_argv_hits() {  # secret_argv_hits <root> <exclusion-array-name>: prints the offending
   local root="$1" excl_name="$2"   # "<path>:<line>:<content>" lines under the root given
@@ -461,11 +466,15 @@ secret_argv_hits() {  # secret_argv_hits <root> <exclusion-array-name>: prints t
   } | grep -vE "$COMMENT_LINE"
 }
 nfiles="$( { find "$SCAN_ROOT" -type f -not -path '*/archive/*' -not -path '*/reports/*' \
-    -not -path '*/backups/*' -not -path '*/diagnostics/*' \
+    -not -path '*/backups/*' -not -path '*/diagnostics/*' -not -path '*/logs/*' \
+    -not -path '*/__pycache__/*' \
+    -not -name '.env*' -not -name '.gdrive_*' \
     -not -name 'curl_secret_header.selftest.sh'
-  find "$SCAN_ROOT2" -type f -not -name 'curl_secret_header.selftest.sh'; } | wc -l | tr -d ' ')"
+  find "$SCAN_ROOT2" -type f -not -path "$SCAN_ROOT2/diagnostics/*" -not -path '*/__pycache__/*' \
+    -not -name '.env*' -not -name '.gdrive_*' \
+    -not -name 'curl_secret_header.selftest.sh'; } | wc -l | tr -d ' ')"
 hits="$( { secret_argv_hits "$SCAN_ROOT" EXCL; secret_argv_hits "$SCAN_ROOT2" EXCL_LIVE; } | sort -u)"
-check "T8 no live file passes or writes out a secret header as an argument (scanned $nfiles files under myia_qdrant/, dated records excepted)" test -z "$hits"
+check "T8 no live file passes or writes out a secret header as an argument (scanned $nfiles files under myia_qdrant/, dated records and secret carriers excepted)" test -z "$hits"
 if [[ -n "$hits" ]]; then
   echo "$hits" | cut -c1-200 | sed 's/^/       /'
 fi
@@ -544,6 +553,18 @@ check "T12 control: legitimate lines are not flagged (non-secret header, in-proc
 if [[ -n "$legit_hits" ]]; then
   echo "$legit_hits" | cut -c1-200 | sed 's/^/       /'
 fi
+
+# ---- T13: CONTROL of T8 — a secret carrier is NOT scanned, and the net still works ---
+# The scan prints the lines it matches: a match inside a live credential file would print a
+# secret. The carriers (.env*, .gdrive_*.json) are gitignored and never committed, so the net
+# excludes them — and the exclusion must not weaken it: the SAME line in an ordinary file is
+# still caught (that is T11).
+printf 'QDRANT__SERVICE__API_KEY=placeholder\napi-key: $KEY\n' > "$T/ctl/.env.production"
+printf '{"private_key": "-----BEGIN PRIVATE KEY-----"}\n' > "$T/ctl/.gdrive_sa.json"
+carrier_hits="$(secret_argv_hits "$T/ctl" EXCL | grep -c 'env.production\|gdrive_sa.json')"
+check "T13 control: a secret carrier (.env.production, .gdrive_sa.json) is NOT scanned by the net" test "$carrier_hits" = "0"
+same_line_caught="$(secret_argv_hits "$T/ctl/scripts" EXCL | grep -c 'former.sh')"
+check "T13 control: the same former form in an ordinary file IS still caught" test "$same_line_caught" -ge "13"
 
 echo ""
 echo "curl_secret selftest: $checks checks, $failc failure(s)"
