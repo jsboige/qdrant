@@ -1,9 +1,12 @@
 services:
   qdrant_students:
-    # Pinned to v1.20.2 (2026-11-18, patch bump after v1.20.0 soak 20d).
+    # Pinned to v1.21.0 (2026-12-27, minor bump after v1.20.2 soak 39d; students
+    # first, plan Q29 step 1 - study merged in PR #126). Takes effect only on
+    # `docker compose -f myia_qdrant/docker-compose.students.yml up -d`.
+    # Rollback = repin v1.20.2 + `up -d`.
     # Students data = regenerable per-workspace `ws-*` code indexes — recall-baseline
     # drift is a non-issue here.
-    image: qdrant/qdrant:v1.20.2
+    image: qdrant/qdrant:v1.21.0
     container_name: qdrant_students
     restart: always
     
