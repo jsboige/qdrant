@@ -4,14 +4,19 @@
 
 services:
   qdrant:
-    # Pinned to v1.20.2 (2026-11-18, patch bump; v1.20.0 soaked 17d prod / 20d students).
+    # Pinned to v1.21.0 (2026-12-29, MINOR bump, plan Q29 step 1 - study PR #126; students first
+    # since 2026-12-28 00:21:13Z after a 24h soak). From v1.20.2 (2026-11-18): PiPNN available by
+    # default, `indexing_algorithm: auto` for NEW graphs, merge_optimizer rework, segment_holder
+    # absorb path. STORAGE UNCHANGED: the `segment` crate stays 0.6.0 and the `collection` crate
+    # stays 0.4.2 in both tags => no version.info migration, no re-quant (trigger =
+    # quantization_config change), rollback = repin v1.20.2 stays valid.
     # From v1.20.0 (2026-11-01): fixes HNSW build 3x-slower regression on many-core hosts (#11343 —
     # i9 24 threads here), restores classic HNSW algorithm by default for NEW graphs (#11553 —
     # graph-quality lever on our recall ceiling), halves cold on-disk HNSW reads (#10743 — our p99),
     # 2x faster turbo8/16 quantization. Same 1.20 storage family, no format change, no re-quant
     # expected (trigger = quantization_config change). Bench vs ARCHIVED 01/11
     # (tq_recall_bench_20261101_v1200_production.md) — never vs unarchived numbers.
-    image: qdrant/qdrant:v1.20.2
+    image: qdrant/qdrant:v1.21.0
     container_name: qdrant_production
     restart: always
     

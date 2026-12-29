@@ -27,6 +27,17 @@ charge déjà cet overlay automatiquement. La zone temp vit dans
 `config/production.optimized.yaml` (`storage.temp_path`) — les DEUX fichiers sont
 montés par le même compose.
 
+**Zone temp EFFECTIVE = `/qdrant/snapshots/tmp/tmp`** (mesuré 27/12 01:00Z,
+`tempdircheck.sh`, contrôle négatif : `tmp/tmp` présent avec `temp_path`, absent
+sans ; lu au code, `toc/snapshots.rs:66-70` et `temp_directories.rs`) : le
+moteur crée SOUS `temp_path` un sous-répertoire `tmp` propre à la passe. Un
+observateur du build cherche donc
+`F:\Backups\qdrant\myia-ai-01\server-snapshots\tmp\tmp\*.snapshot-arc-*` —
+jamais `server-snapshots\tmp\*.snapshot` (il ne s'y trouve rien : le nom final
+n'apparaît qu'après finalisation, dans
+`server-snapshots\roo_tasks_semantic_index\`). Comportement identique sur
+v1.20.2 et v1.21.0.
+
 ## Préconditions (toutes obligatoires)
 
 1. `F:` présent et sain, **≥ 350 Gio libres** (snapshot ~220 Go + marge) :
