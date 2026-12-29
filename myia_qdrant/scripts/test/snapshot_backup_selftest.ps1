@@ -43,6 +43,9 @@
           SERVER-SIDE property and the SA GATE verified the reference alone. Every kept copy is now
           confirmed where the truth of the destination lives; an UNCONFIRMED copy takes no slot and
           is protected from deletion; offsite, a dir without a snapshot file is never deleted.
+      T12 BATCH CAP (2026-12-29, maintainer's letter "effacement par lots"): -RetentionMaxDeletes caps
+          the day dirs ONE run deletes; the rest is left by name for the next run. 0 = no cap. Under
+          -WhatIf nothing is deleted, so the dry-run still lists EVERY candidate.
     Extraction = text between two unique WHOLE lines of the script, so a refactor that moves or
     re-indents a block fails loudly here instead of silently testing stale code.
 
@@ -863,6 +866,27 @@ Assert (((@($c | ForEach-Object { $_.Name }) | Sort-Object) -join ',') -ceq '202
 if ($t11root.StartsWith([System.IO.Path]::GetTempPath()) -and (Test-Path -LiteralPath $t11root)) {
     Remove-Item -LiteralPath $t11root -Recurse -Force
 }
+
+# ---- T12 BATCH CAP OF THE ROTATION (2026-12-29) ---------------------------------------------
+# Maintainer's letter of 2026-12-29 ("OK pour a)" + "effacement par lots"): the rotation to 3
+# copies removes 11-12 permanent offsite copies at once. -RetentionMaxDeletes caps ONE run; the
+# candidates beyond the cap are left for the next run, which recomputes the keep set and confirms
+# it server-side again. Under -WhatIf nothing is deleted => the counter stays 0 => the dry-run
+# still lists EVERY candidate (the split is only announced).
+$t12 = Get-Block 'function Test-RetentionBatchLimit {' '# ---- END Test-RetentionBatchLimit ----'
+Assert ($t12 -match '(?s)^function Test-RetentionBatchLimit \{.*\}\s*$') 'T12 function extracted whole'
+Invoke-Expression $t12
+Assert ((Test-RetentionBatchLimit -MaxDeletes 0 -Deleted 0) -eq $false) 'T12 no cap (0): the run never stops'
+Assert ((Test-RetentionBatchLimit -MaxDeletes 0 -Deleted 99) -eq $false) 'T12 no cap (0): never stops, even after 99 deletions'
+Assert ((Test-RetentionBatchLimit -MaxDeletes 3 -Deleted 0) -eq $false) 'T12 cap 3, 0 deleted: continue'
+Assert ((Test-RetentionBatchLimit -MaxDeletes 3 -Deleted 2) -eq $false) 'T12 cap 3, 2 deleted: continue'
+Assert ((Test-RetentionBatchLimit -MaxDeletes 3 -Deleted 3) -eq $true) 'T12 cap 3, 3 deleted: stop'
+Assert ((Test-RetentionBatchLimit -MaxDeletes 3 -Deleted 4) -eq $true) 'T12 cap 3, 4 deleted: stop'
+Assert (@($lines | Where-Object { $_ -match '\[int\]\$RetentionMaxDeletes\s*=\s*0' }).Count -eq 1) 'T12 the -RetentionMaxDeletes parameter is declared once'
+Assert (@($lines | Where-Object { $_ -match 'Test-RetentionBatchLimit -MaxDeletes \$RetentionMaxDeletes -Deleted \$batchDeleted' }).Count -eq 1) 'T12 the deletion loop consults the cap once'
+Assert (@($lines | Where-Object { $_ -match '\$batchDeleted\+\+' }).Count -eq 2) 'T12 the counter is incremented on both deletion paths'
+Assert (@($lines | Where-Object { $_ -match 'BATCH LIMIT \(-RetentionMaxDeletes=' }).Count -eq 1) 'T12 the batch limit is logged with the names left for the next run'
+Assert (@($lines | Where-Object { $_ -match '\$wouldDelete\+\+' }).Count -eq 1) 'T12 the dry-run counts the candidates it would delete'
 
 Write-Host ("{0} checks, {1} failure(s) under PowerShell {2}" -f $script:checks, $script:failures, $PSVersionTable.PSVersion)
 if ($script:failures -gt 0) { exit 1 }
