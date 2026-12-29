@@ -1,6 +1,6 @@
 # Relevé de redondance — ce qui n'existe qu'en un exemplaire, et ce qui remplit le Drive
 
-**Lane :** myia-ai-01:qdrant · **Date de mesure :** 29/12/2026, horloges lues 00:41Z → 00:53Z
+**Lane :** myia-ai-01:qdrant · **Date de mesure :** 29/12/2026, horloges lues 00:41Z → 01:14Z
 **Commanditaire :** Q30 (registre user, « Q-DISQUE-F ») — « Il faudrait analyse et assurer la redondance avec GDrive là où elle est critique, GDrive qui d'ailleurs a grossi un peu vite après mon achat de 10 To, on doit pouvoir rationaliser. »
 **Objet :** les deux relevés demandés — (1) ce qui n'existe qu'en un exemplaire, (2) ce qui remplit le Drive par dossier.
 
@@ -42,7 +42,7 @@ Toutes les valeurs ci-dessous sont **mesurées**, jamais estimées. Les heures s
 
 ## 2. Ce qui remplit le Drive, par dossier
 
-**Mesure :** énumération récursive du miroir DriveFS `G:\Mon Drive`, 29/12 01:43 → 02:07 locales (1 456,5 s), **1 322 681 fichiers, 7 927,16 Gio** (taille **apparente**). Contrôle : `usageInDrive` du quota = **8 298,71 Gio** ⇒ l'écart de **371,55 Gio** est hors « Mon Drive » (dossiers partagés / Google Docs). Tailles apparentes : un fichier épars y compte sa taille logique.
+**Mesure :** énumération récursive du miroir DriveFS `G:\Mon Drive`, 29/12 **00:43Z → 01:07Z** (1 456,5 s ; 01:43 → 02:07 locales), puis passe L2 (sous-dossiers de `Backups-Cloud`, `MyIA`, `Backups`, `Loisirs`, `Downloads`) **00:55Z → 01:13Z** (1 083 s), **1 322 681 fichiers, 7 927,16 Gio** (taille **apparente**). Contrôle : `usageInDrive` du quota = **8 298,71 Gio** ⇒ l'écart de **371,55 Gio** est hors « Mon Drive » (dossiers partagés / Google Docs). Tailles apparentes : un fichier épars y compte sa taille logique.
 
 | Dossier de premier niveau | Fichiers | Gio | Part |
 |---|---:|---:|---:|
