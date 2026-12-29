@@ -105,23 +105,37 @@ avant la collection.
 
 1. **Plein hebdomadaire** (lundi 02:17 locales) : le seul coût lourd, 417 Go, une fois par semaine ;
 2. **Incrémental quotidien** : le magasin par fichiers ; chaque jour on ne renvoie que les fichiers
-   dont le contenu a changé (≤ 5,46 Gio/jour mesurés, 1,3 % du plein), plus un « pack » d'en-têtes
-   (54 Ko pour le cas d'école, ~7 Mo en production) et un manifeste ;
+   dont le contenu a changé (≤ 5,13 Gio par 12,3 h mesurés, 1,32 % du plein), plus un « pack » d'en-têtes
+   (54 Ko pour le cas d'école, **35,9 Mo en production** : 70 182 en-têtes tar de 512 o, mesuré sur
+   le cliché du 29/12) et un manifeste ;
 3. **Restauration** : le même script canonique, à partir du magasin reconstruit — la
    reconstruction est vérifiée par le sha256 avant l'envoi, et l'essai de la section 4 montre que
    le fichier reconstruit restaure exactement.
 
-Deux réserves honnêtes, à lever avant tout basculement en production :
+Le manifeste du cliché de production du 29/12 (417 Go) a été calculé le jour même — lecture seule,
+**20 min 07 s** — et il remplace les estimations de la première version de cette proposition :
 
-* **le magasin est volumineux** : le premier plein crée ~421 Gio de blobs (un par fichier distinct) ;
+| mesure sur le cliché du 29/12 | valeur |
+| --- | --- |
+| fichiers dans le cliché | **69 561** (621 segments, 639 membres) |
+| contenus distincts (ce que le premier magasin contient) | **31 652 blobs**, 417 135 753 684 o |
+| doublons à l'octet près dans un même cliché | 37 909 fichiers, 289 230 784 o (0,07 %) |
+| blobs de moins de 1 Mio | 21 377 (68 % des blobs), 3,05 Go (0,7 % des octets) |
+| blobs de 256 Mio et plus | 623 (2 % des blobs), 327,9 Go (79 % des octets) |
+| en-têtes tar (le « pack » d'un cliché) | 70 182 × 512 o = 35,9 Mo |
+| sha256 de l'archive entière, calculé par l'outil | `beeaeae7…bf5b061` = **la somme que le moteur publie** |
+
+Trois réserves honnêtes, à lever avant tout basculement en production :
+
+* **le magasin est volumineux** : le premier plein crée **31 652 blobs (417,1 Go, soit 388,5 Gio)** ;
   il faut une politique d'élagage (les `prune` listent les blobs orphelins, ils ne suppriment rien
   tout seuls) ;
-* **Drive et les petits fichiers** : ~15 000 fichiers de blobs ne se téléversent pas fichier par
-  fichier (1 500 requêtes HTTP/h) — il faut empaqueter les blobs en paquets de, disons, 1 Gio, ce
-  qui reste à écrire ;
+* **Drive et les petits fichiers** : 31 652 blobs ne se téléversent pas fichier par fichier, et les
+  deux tiers font moins de 1 Mio pour 0,7 % des octets — il faut empaqueter les petits en paquets de,
+  disons, 1 Gio, et envoyer les 623 gros tels quels ; c'est la brique qui reste à écrire ;
 * le ratio réel de production sera connu **après la première comparaison** de deux manifestes
-  (le manifeste du 29/12 est en cours de calcul ; celui du prochain cliché complet donne le chiffre
-  définitif).
+  (le manifeste du 29/12 sert de référence ; celui du prochain cliché complet donne le chiffre
+  définitif — et dira si les 15 121 fichiers de drapeaux réécrits au redémarrage coûtent zéro).
 
 ## 6. Ce qui a été fait, et ce qui reste
 
