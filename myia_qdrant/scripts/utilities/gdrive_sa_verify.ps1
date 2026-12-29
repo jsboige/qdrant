@@ -26,6 +26,9 @@ param(
     [string]$Machine = 'myia-ai-01',
     [string]$RootFolderId = '1XRXmorb4xmNq4JPxn7oFsKTVWdLOVobT',  # Backups-Cloud/qdrant-snapshots
     [switch]$WhatIfLike,
+    # 2026-12-29: inventory mode prints the 3 newest files; the rotation to 3 copies needs the
+    # NAMED list of everything there (which goes, which is kept). -ListAll prints every file.
+    [switch]$ListAll,
     [string]$SaKeyPath = (Join-Path $PSScriptRoot '..\..\.gdrive_sa.json')
 )
 
@@ -110,7 +113,8 @@ try {
             }
         }
         Write-Output "SAVERIFY: $Machine = $nFiles fichiers server-side, $total o au total"
-        $newest | Sort-Object modifiedTime -Descending | Select-Object -First 3 | ForEach-Object { "  - $($_.name) ($($_.size) o, $($_.modifiedTime))" }
+        if ($ListAll) { $newest | Sort-Object modifiedTime -Descending | ForEach-Object { "  - $($_.name) ($($_.size) o, $($_.modifiedTime))" } }
+        else { $newest | Sort-Object modifiedTime -Descending | Select-Object -First 3 | ForEach-Object { "  - $($_.name) ($($_.size) o, $($_.modifiedTime))" } }
         exit 0
     }
 } catch {

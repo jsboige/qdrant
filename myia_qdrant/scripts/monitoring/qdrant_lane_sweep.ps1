@@ -7,7 +7,9 @@
     healthz x3 (prod/students/external), roo_tasks point-count (floor alert is
     judged by the CALLING agent, not here), VHDX mount via the canonical
     -u root namespace probe (label check), container health, today's backup
-    log tail, watchdog schtask states, DNS-vs-public-IP coherence, and the
+    log tail, watchdog schtask states, DNS-vs-public-IP coherence, the
+    refused (401) request counters of both instances (2026-12-29: the
+    maintainer keeps students reachable and relies on that watch), and the
     embedding watchdog log tail.
 
     Non-goals (agent-side, see .claude/skills/qdrant-sweep): sentinel probe
@@ -81,6 +83,15 @@ try {
     $dns = (Resolve-DnsName qdrant.myia.io -Type A -ErrorAction Stop | Where-Object { $_.IPAddress } | Select-Object -First 1).IPAddress
     Write-Output "dns_qdrant=$dns"
 } catch { Write-Output "dns_qdrant=FAIL ($($_.Exception.Message))" }
+
+Write-Output '=== 9. ESSAIS REFUSES (401) ==='
+# 2026-12-29 (arbitrage du user) : l'acces externe a students reste OUVERT ; la cle neuve et la
+# surveillance des essais refuses suffisent. On compte donc les 401 sur les deux instances.
+# Motif : le statut est le 1er jeton du segment qui suit la requete entre guillemets.
+foreach ($c in @('qdrant_production','qdrant_students')) {
+    $n = @(docker logs $c --since 6h 2>&1 | Select-String -Pattern '"\s401\s').Count
+    Write-Output "$c 401 (6h) = $n"
+}
 
 Write-Output '=== WATCHDOG LOG (embedding, 6 dernieres lignes) ==='
 Get-Content 'C:\ProgramData\maint-scripts\logs\embedding-watchdog.log' -Tail 6

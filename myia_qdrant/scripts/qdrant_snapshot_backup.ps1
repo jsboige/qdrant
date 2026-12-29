@@ -152,6 +152,13 @@ param(
     # — 36 h accepts the 01:17 and 07:17 local sweeps of the next day. A stale delivery
     # (2 days or more) is REFUSED: nothing deleted.
     [int]$RetentionRefMaxAgeHours = 36,
+    # Rotation in batches (maintainer's letter of 2026-12-29: "OK pour a)" + "effacement par
+    # lots"). The rotation to 3 copies removes 11-12 permanent offsite copies at once; with a cap
+    # one run deletes at most N day dirs, logs BY NAME what is left for the next run, and the next
+    # run recomputes the keep set (every kept copy confirmed server-side again). 0 = no cap (the
+    # behaviour before 2026-12-29). Under -WhatIf nothing is deleted, so nothing is counted: the
+    # dry-run keeps listing EVERY candidate.
+    [int]$RetentionMaxDeletes = 0,
     [string]$LogDir      = ''
 )
 
@@ -476,6 +483,17 @@ function Get-EveningPassOlderKept {
     return $kept.ToArray()
 }
 # ---- END Get-EveningPassOlderKept ----
+
+# Batch cap of the rotation (maintainer's letter of 2026-12-29: "effacement par lots"). One run
+# may delete at most -RetentionMaxDeletes day dirs; the candidates beyond the cap are logged BY
+# NAME and left for the next run, which recomputes the keep set and confirms it server-side again.
+# Under -WhatIf nothing is deleted => $Deleted stays 0 => the dry-run lists EVERY candidate (no
+# batch boundary); the split is only announced.
+function Test-RetentionBatchLimit {
+    param([int]$MaxDeletes = 0, [int]$Deleted = 0)
+    return (($MaxDeletes -gt 0) -and ($Deleted -ge $MaxDeletes))
+}
+# ---- END Test-RetentionBatchLimit ----
 
 $refDate = $today
 $eveningPassSkip = $false
@@ -935,6 +953,10 @@ try {
 
 # ========== RETENTION (per destination), with SIZE-GUARD ==========
 
+# Day dirs REALLY deleted by this run, all destinations together: the batch cap is global (a
+# rotation touches the offsite root), not per destination.
+$batchDeleted = 0
+
 foreach ($d in $destinations) {
     $root = $d.Root
     if (-not (Test-Path $root)) { Write-Log "No root yet for $($d.Name) ($root); retention skipped"; continue }
@@ -1072,9 +1094,16 @@ foreach ($d in $destinations) {
     }
 
     $deleted = 0
+    $wouldDelete = 0
+    $batchLeft = @()
     $deleteCandidates = @(Get-RetentionDeleteCandidates -DayDirs @($dayDirs) -Keep $keep -RefDate $refDate -EveningPass ([bool]$RetentionOnly) -Protected $protected)
     foreach ($x in $deleteCandidates) {
         if ((-not $keep.Contains($x.Name)) -and (-not $protected.Contains($x.Name))) {
+            # 2026-12-29: batch cap — stop here and name what is left for the next run.
+            if (Test-RetentionBatchLimit -MaxDeletes $RetentionMaxDeletes -Deleted $batchDeleted) {
+                $batchLeft += $x.Name
+                continue
+            }
             # 2026-12-28: offsite — NO deletion at all for a day dir that holds no local .snapshot
             # file. The delete is by DATE and irreversible, and a dir still empty in the DriveFS
             # mirror can be the image of a day folder whose delivered files are not listed yet. A
@@ -1098,6 +1127,7 @@ foreach ($d in $destinations) {
                     } catch { Write-Log "WARN: perm-delete invocation echouee $($x.Name): $($_.Exception.Message)" 'WARN' }
                     if ($rcPerm -eq 0) {
                         $deleted++
+                        $batchDeleted++
                         Write-Log "Retention ($($d.Name)) deleted PERMANENTLY: $($x.Name)"
                         # Cache eviction DriveFS uniquement apres succes server-side (le dossier est
                         # deja supprime cote Drive ; ceci ne peut pas le ressusciter en corbeille).
@@ -1106,11 +1136,16 @@ foreach ($d in $destinations) {
                         Write-Log "WARN: perm-delete rc=$rcPerm pour $($x.Name) - RIEN supprime (fail-safe : ni definitif ni corbeille ; ESCALADE si recursif, token a re-consentir ?)" 'WARN'
                     }
                 } else {
-                    try { Remove-Item -Path $x.FullName -Recurse -Force; $deleted++; Write-Log "Retention ($($d.Name)) deleted: $($x.Name)" }
+                    try { Remove-Item -Path $x.FullName -Recurse -Force; $deleted++; $batchDeleted++; Write-Log "Retention ($($d.Name)) deleted: $($x.Name)" }
                     catch { Write-Log "WARN: delete failed $($x.Name): $($_.Exception.Message)" 'WARN' }
                 }
-            } else { Write-Log "WhatIf ($($d.Name)): would delete $($x.Name)" }
+            } else { $wouldDelete++; Write-Log "WhatIf ($($d.Name)): would delete $($x.Name)" }
         }
+    }
+    if ($batchLeft.Count -gt 0) {
+        Write-Log "Retention ($($d.Name)) BATCH LIMIT (-RetentionMaxDeletes=$RetentionMaxDeletes): $batchDeleted deleted this run, $($batchLeft.Count) left for the next run: $($batchLeft -join ', ')" 'WARN'
+    } elseif (($RetentionMaxDeletes -gt 0) -and ($wouldDelete -gt $RetentionMaxDeletes)) {
+        Write-Log "WhatIf (batch): -RetentionMaxDeletes=$RetentionMaxDeletes — the first batch stops after $RetentionMaxDeletes deletion(s); the remaining $($wouldDelete - $RetentionMaxDeletes) candidate(s) are deleted by the next runs"
     }
     Write-Log "Retention ($($d.Name)) complete: kept=$($keep.Count) deleted=$deleted$(if ($permDelete) { ' (permanent)' })"
 }
