@@ -2,7 +2,7 @@
 # Binds the PRE-VHDX path (/home/jesse/qdrant_data) and lacks the sentinel gate: do NOT deploy.
 services:
   qdrant:
-    image: qdrant/qdrant:v1.20.2  # repinned from 'latest' 2026-11-18 (never float)
+    image: qdrant/qdrant:v1.21.0  # repinned from v1.20.2 2026-12-29 (never float; canonical = docker-compose.production.yml + pathfix overlay)
     container_name: qdrant_production
     restart: always
     
