@@ -23,6 +23,12 @@ Defauts qui declenchent la sortie immediate (code 3) :
   - ecriture 408          horloges epuisees
   - ecriture 5xx          erreur moteur
   - lecture 5xx           sur la collection cible de la lane (chemin exact)
+  - lecture en echec      sur la collection cible : statut 408 (le moteur a rendu son
+                          erreur de timeout : la requete a ECHOUE) ou 429 (quota).
+                          Mesure 30/12 21:50:20Z : un `query?timeout=30` rendu 408 a
+                          30,01 s => la recherche semantique a echoue pour ce client.
+                          401 et 404 sont EXCLUS : sonde sans cle, collection
+                          inexistante -- ce ne sont pas des pannes du service
   - tempete de lectures   plus de READ_STORM lectures > 5 s sur la collection cible
                           dans UN scan ; mesure 30/12 sur 27 h : 15 defauts de lecture
                           en 6 groupes isoles, 5 au plus par fenetre de 360 s, tous
@@ -68,6 +74,10 @@ TARGET = 'roo_tasks_semantic_index'
 SLOW_PUT = 60.0
 SLOW_READ = 5.0
 READ_STORM = 10
+# Statuts de LECTURE qui sont un echec de la requete (pas une panne du service) :
+# 408 = erreur de timeout du moteur, 429 = quota. 401/404 exclus (sonde sans cle,
+# collection inexistante).
+READ_FAIL_STATUS = frozenset((408, 429))
 WAIT_TIMEOUT_MARGIN = 0.5
 MAX_SCAN_FAILURES = 3
 # Sous-chemins de /points qui sont des LECTURES (POST) : openapi/openapi-points.ytt.yaml
@@ -141,7 +151,7 @@ def classify(data, writer=None):
     c = {'measured': 0, 'access_like': 0, 'unparsed': 0, 'put_total': 0, 'put_slow': 0,
          'put_600': 0, 'put_wait_timeout': 0, 'put_400': 0, 'put_408': 0, 'put_5xx': 0,
          'put_max': 0.0, 'writer_put': 0, 'writer_put_slow': 0,
-         'read_total': 0, 'read_defect': 0, 'read_5xx': 0, 'read_max': 0.0}
+         'read_total': 0, 'read_defect': 0, 'read_5xx': 0, 'read_fail': 0, 'read_max': 0.0}
     worst, read_worst = [], []
     for raw in data.splitlines():
         if 'HTTP/' not in raw:
@@ -185,13 +195,16 @@ def classify(data, writer=None):
         if of_collection(path, TARGET) and method in ('GET', 'POST'):
             c['read_total'] += 1
             c['read_max'] = max(c['read_max'], dur)
+            fail = st >= 500 or st in READ_FAIL_STATUS
             if dur > SLOW_READ:
                 c['read_defect'] += 1
                 read_worst.append((dur, ts, st, path[:200], m.group(7)))
+            elif fail:
+                read_worst.append((dur, ts, st, path[:200], m.group(7)))
+            if fail:
+                c['read_fail'] += 1
             if st >= 500:
                 c['read_5xx'] += 1
-                if dur <= SLOW_READ:
-                    read_worst.append((dur, ts, st, path[:200], m.group(7)))
     c['worst'] = sorted(worst, reverse=True)[:8]
     c['read_worst'] = sorted(read_worst, reverse=True)[:8]
     return c
@@ -200,7 +213,14 @@ def classify(data, writer=None):
 def degraded(c):
     """Un seul defaut suffit : l'outil sort tout de suite."""
     return bool(c['put_600'] or c['put_wait_timeout'] or c['put_400'] or c['put_408']
-                or c['put_5xx'] or c['read_5xx'] or c['read_defect'] > READ_STORM)
+                or c['put_5xx'] or c['read_5xx'] or c['read_fail'] or c['read_defect'] > READ_STORM)
+
+
+def read_reason(st):
+    """Motif d'une lecture listee : 5xx, statut d'echec, sinon « >5 s »."""
+    if st >= 500:
+        return '5xx'
+    return str(st) if st in READ_FAIL_STATUS else '>5 s'
 
 
 def docker_logs(seconds):
@@ -214,10 +234,11 @@ def docker_logs(seconds):
 def report_scan(label, seconds, c, writer):
     part = ' | ecritures %s : n=%d (>5s=%d)' % (writer, c['writer_put'], c['writer_put_slow']) if writer else ''
     emit('%s (fenetre %ds) : ECRITURES n=%d (>5s=%d, >60s=%d, wait_timeout=%d, 400=%d, 408=%d, 5xx=%d, max=%.2f s)%s'
-         ' | lectures %s : n=%d defaut=%d 5xx=%d max=%.2f s | non lues=%d'
+         ' | lectures %s : n=%d defaut=%d 5xx=%d echec=%d max=%.2f s | non lues=%d'
          % (label, seconds, c['put_total'], c['put_slow'], c['put_600'], c['put_wait_timeout'],
             c['put_400'], c['put_408'], c['put_5xx'], c['put_max'], part,
-            TARGET, c['read_total'], c['read_defect'], c['read_5xx'], c['read_max'], c['unparsed']))
+            TARGET, c['read_total'], c['read_defect'], c['read_5xx'], c['read_fail'], c['read_max'],
+            c['unparsed']))
 
 
 def report_defects(c, writer):
@@ -227,7 +248,7 @@ def report_defects(c, writer):
         emit('   ECRITURE %-16s %8.3f s  status=%d  [%s]  %s %s  %s'
              % (reasons, dur, st, who, method, ts, path))
     for dur, ts, st, path, ua in c['read_worst'][:READ_STORM + 3]:
-        emit('   LECTURE %10s %8.3f s  status=%d  %s  %s  UA=%s' % ('5xx' if st >= 500 else '>5 s', dur, st, ts, path, ua))
+        emit('   LECTURE %10s %8.3f s  status=%d  %s  %s  UA=%s' % (read_reason(st), dur, st, ts, path, ua))
     emit('   -> defaut sur la collection de l ecrivain : lot a arreter par lui ;'
         ' ailleurs : attribuer avant d arreter (nightly, envoi Drive, autre client)')
 
@@ -377,6 +398,16 @@ def selftest():
     check('10 lectures > 5 s ne declenchent pas', degraded(classify(reads(READ_STORM))) is False)
     check('11 lectures > 5 s declenchent', degraded(classify(reads(READ_STORM + 1))) is True)
     check('les lectures lentes sont comptees', classify(reads(READ_STORM + 1))['read_defect'] == READ_STORM + 1)
+
+    # lecture EN ECHEC (408/429) : la requete a rate, meme si elle a ete rapide
+    r408 = one(synthetic_line('2026-01-01T00:02:00.100000', 'POST', '%s/points/query?timeout=30' % tp, 408, 120, 'qdrant-js/1.20.0', '30.014000'))
+    check('une lecture 408 est un echec', r408['read_fail'] == 1 and degraded(r408) is True)
+    r429 = one(synthetic_line('2026-01-01T00:02:01.100000', 'POST', '%s/points/query' % tp, 429, 60, 'qdrant-js/1.20.0', '0.500000'))
+    check('une lecture 429 est un echec', r429['read_fail'] == 1 and degraded(r429) is True)
+    r401 = one(synthetic_line('2026-01-01T00:02:02.100000', 'GET', tp, 401, 60, 'Python-urllib/3.14', '0.010000'))
+    check('une lecture 401 n est pas un echec', r401['read_fail'] == 0 and degraded(r401) is False)
+    r404 = one(synthetic_line('2026-01-01T00:02:03.100000', 'GET', tp, 404, 60, 'qdrant-js/1.20.0', '0.010000'))
+    check('une lecture 404 n est pas un echec', r404['read_fail'] == 0 and degraded(r404) is False)
 
     # un scan illisible n'est pas une mesure
     check('une sortie d erreur docker n est pas une mesure', classify('Error response from daemon: No such container: qdrant_production\n')['measured'] == 0)
