@@ -92,4 +92,8 @@ if best[1] and best[2]:
         len(vq), max([r[2] for r in vq]) if vq else -1.0))
     print('  ecritures PUT dans la fenetre: %d  (max %.2fs)' % (
         len(puts), max([r[2] for r in puts]) if puts else -1.0))
-    print('  -> 0 requete vecteur = la fenetre ne prouve rien (regle du skill 3 bis).')
+    # Rappel du piege UNIQUEMENT quand il s'applique (mesure du 30/12 : la ligne
+    # etait inconditionnelle et lisait « la fenetre ne prouve rien » meme
+    # quand la fenetre contenait des requetes vecteur).
+    if not vq:
+        print('  -> 0 requete vecteur = la fenetre ne prouve rien (regle du skill 3 bis).')
