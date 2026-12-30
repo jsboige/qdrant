@@ -3,6 +3,7 @@
 usage: python night_read_profile.py --collection NAME [--archive-dir DIR] [--extra LOG ...]
                                      [--from-hour HH] [--to-hour HH]
                                      [--chain-from HH:MM] [--chain-to HH:MM]
+                                     [--protocol-from HH:MM] [--protocol-to HH:MM]
                                      [--out FILE] [--csv]
 
 Pourquoi cet instrument (30/12/2026, issue roo-extensions #5526) : la question posee est
@@ -19,7 +20,18 @@ Ce que rend la table, par nuit (nuit = [D from-hour:00Z, D to-hour:00Z], D = dat
   - fenetre propre: plus longue fenetre sans AUCUN defaut (tout trafic de la collection) dans la
                    nuit, avec le nombre de requetes vecteur qu'elle contient (une fenetre propre
                    sans requete vecteur ne prouve rien) ;
-  - ecritures    : n ecritures (PUT points / PUT index / POST payload), dont > 5 s.
+  - ecritures    : n ecritures (PUT points / PUT index / POST payload), dont > 5 s ;
+  - defauts [P]  : defauts dont le DEBUT tombe dans la fenetre de protocole [protocol-from,
+                   protocol-to] (defaut 01:37-01:43Z, la fenetre de lecture de l'issue #5526) ;
+  - 1er defaut   : le premier defaut de la nuit (heure de debut, type, statut, famille de UA).
+
+Regles de lecture :
+  - une ligne d'acces est datee a sa FIN ; le debut = fin - duree. Les defauts sont dates par
+    leur DEBUT (sinon une reponse lente se voit attribuer la mauvaise heure) ;
+  - les appels a /snapshots sont la passe de nuit, pas du trafic client : exclus ;
+  - les sondes de la lane (Referer lane-sweep-probe) sont exclues ;
+  - les doublons (meme ligne rejouee dans deux dumps) sont dedupliques ;
+  - une nuit sans dump est **non mesurable** : elle est rendue telle quelle, jamais « propre ».
 
 ⚠ Les fins de chemin REELES portent une chaine de requete (`PUT .../points?wait=false`) : la
 classification se fait sur le chemin SANS la chaine de requete, jamais sur le chemin brut.
@@ -27,19 +39,10 @@ Mesure 30/12 : sur 72 h de journal reel, `PUT points?wait=` = 14 553 requetes do
 (5xx ou > 5 s) — un test `endswith('/points')` les laissait TOUTES hors du profil, et les
 fenetres « propres » etaient alors surestimees. C'est l'auto-test qui l'a vu.
 
-Regles de lecture :
-  - une ligne d'acces est datee a sa FIN ; le debut = fin - duree (les defauts sont donc dates
-    par leur debut, sinon une reponse lente se voit attribuer la mauvaise heure) ;
-  - les appels a /snapshots sont la passe de nuit, pas du trafic client : exclus ;
-  - les sondes de la lane (Referer lane-sweep-probe) sont exclues ;
-  - les doublons (meme ligne rejouee dans deux dumps) sont dedupliques ;
-  - une nuit sans dump est **non mesurable** : elle est rendue telle quelle, jamais « propre ».
-
 Lecture seule : aucun fichier n'est ecrit (sauf --out), aucune requete n'est emise vers le moteur.
 """
 import argparse
 import gzip
-import io
 import os
 import re
 import sys
@@ -47,6 +50,7 @@ from datetime import datetime, timedelta
 
 LINE = re.compile(r'^(\S+?)Z\s+\S+\s+\S+:\s+\S+\s+"(\w+) (\S+) HTTP/[\d.]+"\s+(\d{3})\s+(\d+)\s+"([^"]*)"\s+"([^"]*)"\s+([\d.]+)')
 
+# Lecture : fin de chemin -> nature. Ecriture : (methode, fin de chemin) -> nature.
 READ_TAILS = {
     'points/scroll': 'scroll',
     'points/count': 'count',
@@ -63,10 +67,11 @@ WRITE_KINDS = set(WRITE_TAILS.values())
 
 
 def parse_line(line, coll_prefix):
+    """Rend (debut, fin, statut, duree, nature, UA, chemin) ou None."""
     m = LINE.match(line.strip())
     if not m:
         return None
-    ts = datetime.fromisoformat(m.group(1)[:19])
+    end = datetime.fromisoformat(m.group(1)[:19])
     meth, path = m.group(2), m.group(3)
     if coll_prefix not in path:
         return None
@@ -85,7 +90,7 @@ def parse_line(line, coll_prefix):
         kind = WRITE_TAILS[(meth, tail)]
     else:
         return None
-    return (ts, st, dur, kind, m.group(7), path)
+    return (end - timedelta(seconds=dur), end, st, dur, kind, m.group(7), path)
 
 
 def iter_lines(paths):
@@ -121,6 +126,8 @@ def main():
     ap.add_argument('--to-hour', type=int, default=6)
     ap.add_argument('--chain-from', default='01:30')
     ap.add_argument('--chain-to', default='01:45')
+    ap.add_argument('--protocol-from', default='01:37')
+    ap.add_argument('--protocol-to', default='01:43')
     ap.add_argument('--min-coverage', type=int, default=50,
                     help='requetes en dessous desquelles la nuit est rendue NON MESURABLE')
     ap.add_argument('--out', default=None)
@@ -140,69 +147,76 @@ def main():
         r = parse_line(line, C)
         if r is None:
             continue
-        key = (r[0].isoformat(), r[1], r[2], r[3], r[4], r[5])
+        key = (r[0].isoformat(), r[1].isoformat(), r[2], r[3], r[4], r[5], r[6])
         if key in seen:
             continue
         seen.add(key)
         rows.append(r)
-    rows.sort()
+    rows.sort(key=lambda r: (r[0], r[1]))
 
     ch_f = datetime.strptime(args.chain_from, '%H:%M').time()
     ch_t = datetime.strptime(args.chain_to, '%H:%M').time()
+    pr_f = datetime.strptime(args.protocol_from, '%H:%M').time()
+    pr_t = datetime.strptime(args.protocol_to, '%H:%M').time()
 
     nights = {}
     for r in rows:
         d = r[0].date()
-        nh = r[0].hour
-        if nh >= args.from_hour and nh < args.to_hour:
+        if args.from_hour <= r[0].hour < args.to_hour:
             nights.setdefault(d, []).append(r)
 
     lines_out = []
     if args.csv:
         lines_out.append('nuit,couverture,lectures_n,lectures_defauts,5xx,plus5s,vecteur_n,vecteur_plus5s,'
-                         'chaine_1re,chaine_familles,fenetre_propre_min,fenetre_vecteur,ecritures_n,ecritures_plus5s,mesurable')
+                         'chaine_1re,chaine_familles,fenetre_propre_min,fenetre_vecteur,ecritures_n,ecritures_plus5s,'
+                         'mesurable,defauts_protocole,premier_defaut')
     else:
         lines_out.append('nuit   | couv | lect n/def  5xx  >5s | vect n >5s | chaine (1re vecteur) | '
-                         'fenetre propre (min, vect dedans) | ecrit n >5s | mesurable')
-        lines_out.append('-' * 140)
+                         'fenetre propre (min, vect dedans) | ecrit n >5s | mesurable | '
+                         'defauts [%s-%s] | 1er defaut' % (args.protocol_from, args.protocol_to))
+        lines_out.append('-' * 200)
 
     for d in sorted(nights):
         rs = nights[d]
         covers = len(rs)
-        reads = [r for r in rs if r[3] not in WRITE_KINDS]
-        writes = [r for r in rs if r[3] in WRITE_KINDS]
-        vectors = [r for r in reads if r[3] == 'query']
-        rdef = [r for r in reads if r[1] >= 500 or r[2] > 5]
-        wdef = [r for r in writes if r[1] >= 500 or r[2] > 5]
-        vdef = [r for r in vectors if r[1] >= 500 or r[2] > 5]
+        reads = [r for r in rs if r[4] not in WRITE_KINDS]
+        writes = [r for r in rs if r[4] in WRITE_KINDS]
+        vectors = [r for r in reads if r[4] == 'query']
+        rdef = [r for r in reads if r[2] >= 500 or r[3] > 5]
+        wdef = [r for r in writes if r[2] >= 500 or r[3] > 5]
+        vdef = [r for r in vectors if r[2] >= 500 or r[3] > 5]
         measurable = covers >= args.min_coverage
 
-        # chaine : 1re requete vecteur dans la fenetre [chain-from, chain-to]
+        # chaine : 1re requete vecteur (par son DEBUT) dans la fenetre [chain-from, chain-to]
         chain = None
         for r in vectors:
-            t = r[0].time()
-            if ch_f <= t <= ch_t:
+            if ch_f <= r[0].time() <= ch_t:
                 chain = r
                 break
-        chain_fams = sorted({fam(r[4]) for r in vectors
-                             if ch_f <= r[0].time() <= ch_t})
+        chain_fams = sorted({fam(r[5]) for r in vectors if ch_f <= r[0].time() <= ch_t})
+
+        # fenetre de protocole : defauts dont le debut tombe dedans
+        pdef = [r for r in rs if (r[2] >= 500 or r[3] > 5) and pr_f <= r[0].time() <= pr_t]
+
+        # 1er defaut de la nuit (par son debut)
+        alldef = sorted([r for r in rs if r[2] >= 500 or r[3] > 5], key=lambda r: r[0])
+        first_def = alldef[0] if alldef else None
 
         # plus longue fenetre sans defaut, tout trafic, dans la nuit
-        allrows = sorted(rs, key=lambda r: r[0])
-        bad_times = sorted({r[0] for r in allrows if r[1] >= 500 or r[2] > 5})
+        bad_times = sorted({r[0] for r in rs if r[2] >= 500 or r[3] > 5})
         best = timedelta(0)
         best_pair = None
-        prev = allrows[0][0]
+        prev = min(r[0] for r in rs)
         for t in bad_times:
             g = t - prev
             if g > best:
                 best = g
                 best_pair = (prev, t)
             prev = max(prev, t)
-        g = allrows[-1][0] - prev
+        g = max(r[1] for r in rs) - prev
         if g > best:
             best = g
-            best_pair = (prev, allrows[-1][0])
+            best_pair = (prev, max(r[1] for r in rs))
         vq_in_best = 0
         if best_pair:
             vq_in_best = sum(1 for r in vectors if best_pair[0] <= r[0] <= best_pair[1])
@@ -212,24 +226,27 @@ def main():
                                                     best_pair[0].strftime('%H:%M:%S'),
                                                     best_pair[1].strftime('%H:%M:%S'), vq_in_best)
                    if best_pair else 'n/a')
+        first_txt = ('%s %s %d %s' % (first_def[0].strftime('%H:%M:%S'), first_def[4], first_def[2],
+                                     fam(first_def[5])) if first_def else 'aucun')
         if args.csv:
-            lines_out.append('%s,%d,%d,%d,%d,%d,%d,%d,%s,%s,%.1f,%d,%d,%d,%s' % (
-                d, covers, len(reads), len(rdef), sum(1 for r in reads if r[1] >= 500),
-                sum(1 for r in reads if r[2] > 5), len(vectors), len(vdef),
+            lines_out.append('%s,%d,%d,%d,%d,%d,%d,%d,%s,%s,%.1f,%d,%d,%d,%s,%d,%s' % (
+                d, covers, len(reads), len(rdef), sum(1 for r in reads if r[2] >= 500),
+                sum(1 for r in reads if r[3] > 5), len(vectors), len(vdef),
                 chain[0].strftime('%H:%M:%S') if chain else '', '|'.join(chain_fams),
                 best.total_seconds() / 60, vq_in_best, len(writes), len(wdef),
-                'oui' if measurable else 'NON'))
+                'oui' if measurable else 'NON', len(pdef), first_txt))
         else:
-            lines_out.append('%s | %4d | %5d/%-4d %3d %4d | %4d %4d | %-22s | %-46s | %4d %4d | %s' % (
+            lines_out.append('%s | %4d | %5d/%-4d %3d %4d | %4d %4d | %-22s | %-46s | %4d %4d | %s | %6d | %s' % (
                 d.strftime('%m-%d'), covers, len(reads), len(rdef),
-                sum(1 for r in reads if r[1] >= 500), sum(1 for r in reads if r[2] > 5),
+                sum(1 for r in reads if r[2] >= 500), sum(1 for r in reads if r[3] > 5),
                 len(vectors), len(vdef), chain_txt, win_txt, len(writes), len(wdef),
-                'oui' if measurable else 'NON (couverture < %d)' % args.min_coverage))
+                'oui' if measurable else 'NON (couverture < %d)' % args.min_coverage,
+                len(pdef), first_txt))
 
     header = ('fichiers lus: %d | requetes de la collection (dedupliquees): %d | nuits: %d | '
-              'fenetre %02d:00Z-%02d:00Z | chaine %s-%s' %
+              'fenetre %02d:00Z-%02d:00Z | chaine %s-%s | protocole %s-%s' %
               (len(paths), len(rows), len(nights), args.from_hour, args.to_hour,
-               args.chain_from, args.chain_to))
+               args.chain_from, args.chain_to, args.protocol_from, args.protocol_to))
     out = '\n'.join([header, ''] + lines_out)
     print(out)
     if args.out:
