@@ -4,7 +4,8 @@
 
 **Objet :** inventorier, **sans rien toucher**, les clichés students du 20/03/2026 que la maintenance porte
 au registre user (`Q-QDRANT-SNAPSHOTS`, réponse attendue avant le 30/12 09:00Z) — pour que le geste, s'il est
-autorisé, soit borné et vérifiable. Aucune suppression n'a été faite ; aucune ne le sera sans la réponse.
+autorisé, soit borné et vérifiable. Aucune suppression n'a été faite par ce document ; le geste autorisé a
+ensuite été exécuté le **30/12/2026** — voir la section « Exécution (2026-12-30) » en bas de page.
 
 ## Source et méthode
 
@@ -305,3 +306,35 @@ allocated_bytes, volume, mount).
 - **La suppression n'est pas un gain de place immédiat** : C: ne récupère la place qu'à la compactation du VHDX Docker.
 - **Le geste est hors de ma main** : suppression définitive d'un volume Docker partagé ⇒ réponse du registre user d'abord,
   exécution par lots de 20 maximum, espace libre C: avant/après, arrêt à la première anomalie, journal de ce qui est retiré.
+  *(Ces conditions ont été respectées lors de l'exécution du 30/12 — section suivante.)*
+
+## Exécution (2026-12-30)
+
+**Autorisation (vérifiée, pas déduite).** La réponse du mainteneur est arrivée par le relais CoursIA, puis a
+été **confrontée à l'extrait de sa feuille** (`releve-20261229-2325Z.jsonl` / `diff-20261229-2325Z.txt`) :
+`CHOIX-AI01` = « OK pour tes recos », et le point 2 (supprimer les clichés du 20/03) = « 2 oui ». Le geste est
+donc **autorisé** ; il ne s'agit pas d'une déduction de ma part.
+
+**Geste.** Suppression par l'API du moteur (`DELETE /collections/{c}/snapshots/{n}` — le moteur retire le
+cliché **et** son `.checksum`, `lib/collection/src/common/snapshots_manager.rs:511` en v1.21.0), sur
+l'instance students, en **13 lots de 20 clichés**. Le volume `myia_qdrant_qdrant-students-snapshots` ne
+contenait **que** ces 520 fichiers (260 clichés + 260 `.checksum`, 27 989 636 352 o apparents).
+
+| Mesure | Valeur |
+|---|---|
+| Dry-run posté sur le dashboard | 00:26Z (avant le geste) |
+| Fenêtre d'exécution | 00:26:30Z → 00:27:36Z |
+| Fichiers retirés | **520** (0 fichier, 0 o restant dans le volume) |
+| Anomalies | **0** — `CONFORME` après chaque lot (inventaire re-compté contre le manifeste) |
+| `healthz` students | **200** avant, après chaque lot, à la fin |
+| Collections students | **354** avant, après chaque lot, à la fin |
+| Espace libre C: | 801 650 307 072 → 801 378 148 352 o (**aucune place rendue** : le VHDX Docker, 863,55 Go, doit être compacté) |
+
+**Portes testées avant le geste (contrôles négatifs).** Un lot fantôme sur un nom de cliché inexistant rend
+`HTTP 404` (`Not found: Snapshot … not found`) ; un contrôle d'inventaire volontairement faux déclenche
+`ARRET DU GESTE` sur 41 écarts (`ENCORE-PRESENT …`). Les deux portes ont été prouvées **capables d'arrêter le
+geste** avant d'être utilisées pour de vrai.
+
+**Ce qui reste ouvert (hors de cette page).** La place n'est rendue à C: qu'à la **compaction du VHDX
+Docker** (volet Maintenance). Le contenu des clichés retirés n'a jamais été vérifié par cette lane : leur
+utilité a été tranchée par le mainteneur, sur la question que la maintenance portait au registre.
