@@ -308,10 +308,10 @@ def selftest():
         synthetic_line('2026-01-01T00:00:05.100000', 'GET', tp, 200, 700, 'qdrant-js/1.20.0', '0.2'),
     ]
     c = classify('\n'.join(base) + '\n')
-    check('PUT total = 3', c['put_total'] == 3)
-    check('PUT > 60 s = 2', c['put_600'] == 2)
-    check('PUT 400 = 1', c['put_400'] == 1)
-    check('PUT 408 = 1', c['put_408'] == 1)
+    check('ecritures totales = 3', c['put_total'] == 3)
+    check('ecritures > 60 s = 2', c['put_600'] == 2)
+    check('ecritures 400 = 1', c['put_400'] == 1)
+    check('ecritures 408 = 1', c['put_408'] == 1)
     check('lectures cible = 3', c['read_total'] == 3)
     check('lecture > 5 s = 1', c['read_defect'] == 1)
     check('lecture 5xx = 1', c['read_5xx'] == 1)
@@ -319,8 +319,8 @@ def selftest():
     check('la plus lente est listee', c['worst'] and c['worst'][0][0] == 95.25)
     healthy = synthetic_line('2026-01-01T00:00:06.100000', 'PUT', '/collections/ws-x/points', 200, 79, 'qdrant-js/1.20.0', '1.2') + '\n'
     clean = classify(healthy)
-    check('un PUT sain ne degrade pas', degraded(clean) is False)
-    check('un PUT sain compte', clean['put_total'] == 1)
+    check('une ecriture saine ne degrade pas', degraded(clean) is False)
+    check('une ecriture saine compte', clean['put_total'] == 1)
 
     # chemin exact : la collection-info sans slash compte, un prefixe voisin ne compte pas
     one = lambda line: classify(line + '\n')
@@ -445,7 +445,7 @@ def selftest():
     _report_reset()
     check('le rapport est ecrit a la sortie immediate', code == 3 and 'DEGRADATION : sortie IMMEDIATE' in text)
     check('le rapport nomme qui ecrit (ecrivain, lane)', '[ECRIVAIN] ' in text and '[lane] ' in text)
-    check('le rapport porte le motif de chaque PUT', '>60 s+400' in text and '>60 s+408' in text)
+    check('le rapport porte le motif de chaque ecriture', '>60 s+400' in text and '>60 s+408' in text)
 
     _SELFTEST = False
     for label, res in checks:
