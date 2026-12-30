@@ -30,6 +30,11 @@ Regles de lecture :
     leur DEBUT (sinon une reponse lente se voit attribuer la mauvaise heure) ;
   - les appels a /snapshots sont la passe de nuit, pas du trafic client : exclus ;
   - les sondes de la lane (Referer lane-sweep-probe) sont exclues ;
+  - les sondes de la lane sur `POST .../points/search` sont exclues PAR LEUR CLIENT : `curl/`
+    (l'e2e de la lane) et `PowerShell` (le script de sweep). Mesure 30/12 sur l'archive : les
+    47 requetes `curl` DEFECTUEUSES sont toutes des `POST points/search` (l'e2e), et la famille
+    PowerShell (247 requetes) n'a qu'un seul defaut, du meme type ; sans cette exclusion, ces
+    sondes fermaient des fenetres « propres » qui sont en fait du trafic client ;
   - les doublons (meme ligne rejouee dans deux dumps) sont dedupliques ;
   - une nuit sans dump est **non mesurable** : elle est rendue telle quelle, jamais « propre ».
 
@@ -84,6 +89,12 @@ def parse_line(line, coll_prefix):
     if not base.startswith(coll_prefix):
         return None
     tail = base[len(coll_prefix):]
+    # SONDES DE LA LANE : l'e2e (`curl`) et le script de sweep (PowerShell) interrogent
+    # `POST /points/search` sans porter de Referer ; leur lenteur ne dit rien du trafic client.
+    # Mesure 30/12 sur l'archive : 47 defauts `curl` sur 47 requetes `POST points/search`, tous
+    # a eux (l'e2e), et 1 defaut PowerShell du meme type sur 247 requetes de la famille.
+    if tail == 'points/search' and (m.group(7).startswith('curl/') or 'PowerShell' in m.group(7)):
+        return None
     if meth == 'POST' and tail in READ_TAILS:
         kind = READ_TAILS[tail]
     elif (meth, tail) in WRITE_TAILS:

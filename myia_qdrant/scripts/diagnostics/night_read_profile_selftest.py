@@ -70,6 +70,11 @@ def build_log():
     out.append(line("2026-12-11T05:30:00", "PUT", P + "index?wait=false", 200, 20, "-", Q, "0.20"))    # ecriture : index
     out.append(line("2026-12-11T05:45:00", "POST", P + "points/payload?wait=true", 200, 20, "-", Q, "0.30"))  # ecriture : payload
     out.append(line("2026-12-11T05:50:00", "POST", P + "points/search", 200, 100, "-", Q, "0.20"))    # lecture : search
+    # SONDES DE LA LANE sur `POST points/search` : l'e2e (curl) et le script de sweep (PowerShell).
+    # Elles ne doivent compter NI dans les lectures NI dans les defauts NI dans la borne de la fenetre.
+    out.append(line("2026-12-11T05:55:00", "POST", P + "points/search", 200, 100, "-", "curl/8.14.1", "20.00"))
+    out.append(line("2026-12-11T05:57:00", "POST", P + "points/search", 200, 100, "-",
+                    "Mozilla/5.0 (Windows NT 10.0; PowerShell/7.5.2)", "25.00"))
     # une ligne hors fenetre (17h) : comptee par le passage 17-20h, pas par 00-06h
     out.append(line("2026-12-11T17:40:00", "POST", P + "points/scroll", 200, 100, "-", Q, "6.00"))
     return out
@@ -166,6 +171,12 @@ def main():
         check("12-11 : couverture = 10 requetes (6 lectures + 4 ecritures)", c[1] == "10")
         check("12-11 : 0 defaut dans la fenetre de protocole", c[8] == "0")
         check("12-11 : 1er defaut = l'ECRITURE de 02:59:48 (aucun defaut de lecture)", c[9] == "02:59:48 PUT-points 200 qdrant-js")
+        # sondes de la lane (curl + PowerShell sur POST points/search) : exclues des lectures,
+        # des defauts ET de la borne de la fenetre (sinon la fenetre finirait a 05:57).
+        check("12-11 : les sondes de la lane (curl, PowerShell) sont exclues : 6 lectures, 0 defaut",
+              lect == ["6/0", "0", "0"])
+        check("12-11 : les sondes de la lane ne ferment pas la fenetre propre (fin 05:50:00)",
+              c[5] == "170.2 min (02:59:48 -> 05:50:00), 1 vect")
 
     # une ligne rejouee (meme ligne dans deux dumps) est dedupliquee
     rc_dup, out_dup = run(build_log() + build_log()[:3] + build_log()[-1:])
