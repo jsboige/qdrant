@@ -37,7 +37,10 @@ d'episodes de lecture du dossier du 23/11) : il ne se lance que dans une fenetre
 porteuses, sous une veille du trafic REEL (`write_pass_watch.py --ignore-ua`), avec une ECHEANCE
 (`--deadline`) et un fichier d'arret. Mesure 30/12 (2 572 pages de la collection de production,
 charge utile comprise) : 0,108 s par page, 9,3 pages/s sans attente. Le rythme par defaut est
-5 pages/s : precaution communiquee aux pairs le 30/12, pas une loi mesuree.
+5 pages/s : precaution communiquee aux pairs le 30/12, pas une loi mesuree. Depuis la 1.1.1 ce
+rythme est REEL : un debut de page au plus toutes les 1/R secondes, le temps de la page se deduisant
+de l'attente. Mesure 31/12 (passe de production, 1 240 pages) : 5 pages/s nominaux donnaient
+2,87 pages/s, l'attente de 0,2 s s'AJOUTANT aux ~0,15 s de chaque page.
 
 Balayage complet -- arrets propres (l'etat est ecrit, la passe reprend apres le dernier identifiant
 lu, aucune page n'est rejouee) : fichier d'arret present, echeance atteinte, borne `--limit`, fin du
@@ -58,7 +61,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 DEFAULT_ENV = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".env.production")
 # Nom de client de l'outil : chaque requete qu'il emet se reconnait dans le journal d'acces du moteur
 # (le serveur ne voit qu'une adresse client), et la veille du trafic reel peut l'ecarter.
@@ -90,7 +93,8 @@ PILOT_PREFIX = "__PILOT__"
 SCAN_LABEL = "balayage-complet"
 SCAN_STATE_EVERY = 20         # pages entre deux ecritures de l'etat de reprise
 SCAN_PROGRESS_EVERY = 250     # pages entre deux lignes de progression (sur stderr)
-SCAN_PACE_DEFAULT = 5.0       # pages/s au plus : precaution du 30/12 (mesure : 9,3 pages/s sans attente)
+SCAN_PACE_DEFAULT = 5.0       # debuts de page par seconde AU PLUS (reel depuis 1.1.1) : precaution du 30/12
+                               # (mesure : 9,3 pages/s sans attente)
 SCAN_PACE_MAX = 20.0          # au-dela : une faute de frappe, pas un choix
 SCAN_SLOW_PAGE = 0.5          # s : au-dela, la passe attend au moins la duree de la page lente
 SCAN_TIMEOUT = 60             # s par page
@@ -472,13 +476,18 @@ def scan_all(q, args, collection, index, keys, fps, state_path, stop_path, deadl
             if args.limit and read >= args.limit:
                 reason = "limit"
                 break
-            delay = 1.0 / args.pages_per_sec
+            # le rythme est REEL : l'intervalle se compte entre deux DEBUTS de page, donc le temps de
+            # la page (requete + balayage) se deduit de l'attente. Mesure 31/12 (passe de production,
+            # 1 240 pages) : 5 pages/s nominaux donnaient 2,87 pages/s, l'attente de 0,2 s s'AJOUTANT
+            # aux ~0,15 s de chaque page.
+            wait = max(0.0, 1.0 / args.pages_per_sec - (clock() - t_page))
             if lat > SCAN_SLOW_PAGE:
-                # une page lente dit que le moteur est a la peine : la passe attend au moins le temps
-                # que cette page a pris, au lieu d'enchainer
-                delay = max(delay, lat)
+                # une page lente dit que le moteur est a la peine : apres sa FIN la passe attend au
+                # moins le temps que cette page a pris, au lieu d'enchainer
+                wait = max(wait, lat)
                 backoffs += 1
-            sleep(delay)
+            if wait > 0:
+                sleep(wait)
     except (Exception, SystemExit) as exc:
         error = "%s : %s" % (type(exc).__name__, str(exc)[:200])
         reason = "error"
@@ -642,7 +651,8 @@ def main():
     ap.add_argument("--stop-file", help="balayage complet : sa PRESENCE arrete proprement la passe (defaut : <state>.stop)")
     ap.add_argument("--deadline", help="balayage complet : heure UTC AAAA-MM-JJTHH:MM:SSZ de l'arret propre")
     ap.add_argument("--pages-per-sec", type=float, default=SCAN_PACE_DEFAULT,
-                    help="balayage complet : rythme maximal de pages (defaut %(default)s)")
+                    help="balayage complet : rythme maximal REEL de pages, un debut de page au plus toutes les 1/R s "
+                         "(defaut %(default)s)")
     args = ap.parse_args()
 
     if args.selftest:
@@ -906,9 +916,11 @@ def selftest_scan(tmpdir):
 
         def __init__(self, pages=PAGES, lat=0.01, fail=None):
             self.pages, self.bodies, self.lat, self.fail, self.now, self.naps = list(pages), [], lat, fail, 1000.0, []
+            self.starts = []  # horloge au DEBUT de chaque requete
 
         def scroll(self, collection, body):
             self.bodies.append(body)
+            self.starts.append(self.now)
             if self.fail is not None and len(self.bodies) == self.fail:
                 raise SystemExit("scroll HTTP 500 : factice")
             self.now += self.lat
@@ -955,7 +967,10 @@ def selftest_scan(tmpdir):
     check("l'etat final dit complet et ne garde plus de point de reprise",
           doc["complete"] is True and doc["last_id"] is None and doc["reason"] == "end")
     check("l'etat ne porte aucune valeur", val not in open(state, "r", encoding="utf-8").read())
-    check("le rythme s'applique entre deux pages (0,2 s, deux fois)", len(f.naps) == 2 and all(abs(x - 0.2) < 1e-9 for x in f.naps))
+    check("le rythme est REEL : la page (0,01 s) compte dans l'intervalle, attente de 0,19 s, deux fois",
+          len(f.naps) == 2 and all(abs(x - 0.19) < 1e-9 for x in f.naps))
+    check("deux debuts de page consecutifs sont espaces d'exactement 0,2 s (5 pages/s REELS)",
+          len(f.starts) == 3 and all(abs(b - a - 0.2) < 1e-9 for a, b in zip(f.starts, f.starts[1:])))
     check("pas de fichier temporaire laisse", not os.path.exists(state + ".tmp"))
     check("code de sortie d'une passe complete = 0", scan_exit(r["reason"], r["complete"]) == 0)
 
@@ -1014,16 +1029,35 @@ def selftest_scan(tmpdir):
     check("echeance deja passee : aucune requete", r["reason"] == "deadline" and r["pages"] == 0)
 
     # ralentissement
+    def gaps(fake):
+        return [b - a for a, b in zip(fake.starts, fake.starts[1:])]
+
     reset()
     f = Fake(lat=0.9)
     r = run_scan(f)
     check("une page lente (0,9 s) fait attendre au moins ce temps, a chaque page lente",
           r["backoffs"] == 2 and len(f.naps) == 2 and all(abs(x - 0.9) < 1e-9 for x in f.naps))
+    check("une page lente (0,9 s) : le debut suivant a 1,8 s (la page, PUIS l'attente), pas 0,9 s",
+          r["backoffs"] == 2 and all(abs(g - 1.8) < 1e-9 for g in gaps(f)))
     reset()
     f = Fake(lat=0.3)
     r = run_scan(f)
-    check("une page a 0,3 s ne ralentit pas : le rythme seul s'applique",
-          r["backoffs"] == 0 and all(abs(x - 0.2) < 1e-9 for x in f.naps))
+    check("une page a 0,3 s ne ralentit pas et n'ajoute aucune attente : un debut tous les 0,3 s",
+          r["backoffs"] == 0 and f.naps == [] and all(abs(g - 0.3) < 1e-9 for g in gaps(f)))
+
+    # le rythme annonce est le rythme REEL (mesure 31/12 : l'attente s'ajoutait au temps de la page)
+    reset()
+    f = Fake(lat=0.148)
+    r = run_scan(f)
+    check("mesure 31/12 : page de 0,148 s a 5 pages/s => un debut de page tous les 0,2 s (avant : 0,348 s)",
+          r["pages"] == 3 and all(abs(g - 0.2) < 1e-9 for g in gaps(f)) and all(abs(x - 0.052) < 1e-9 for x in f.naps))
+    reset()
+    fast = Args()
+    fast.pages_per_sec = 10.0
+    f = Fake(lat=0.01)
+    r = run_scan(f, fast)
+    check("--pages-per-sec 10 : un debut de page tous les 0,1 s (attente de 0,09 s)",
+          all(abs(g - 0.1) < 1e-9 for g in gaps(f)) and all(abs(x - 0.09) < 1e-9 for x in f.naps))
 
     # erreur
     reset()
